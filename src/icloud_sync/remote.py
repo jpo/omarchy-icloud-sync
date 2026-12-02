@@ -35,6 +35,7 @@ from pyicloud.services.drive import DriveNode
 from icloud_sync.config import SyncConfig, ensure_private_dir, get_session_dir
 from icloud_sync.ignore import PathFilter
 from icloud_sync.models import AuthRequiredError, ICloudSyncError, RateLimitError, RemoteItem
+from icloud_sync.state import FolderFingerprint, SyncRecord
 
 LOGGER = logging.getLogger(__name__)
 
@@ -223,6 +224,15 @@ def _node_mtime_ts(node: DriveNode) -> float:
     return dt.timestamp()
 
 
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _node_to_remote_item(rel_path: str, node: DriveNode) -> RemoteItem:
     node_type = node.type
     is_folder = node_type in ("folder", "app_library")
@@ -242,7 +252,36 @@ def _node_to_remote_item(rel_path: str, node: DriveNode) -> RemoteItem:
         mtime=_node_mtime_ts(node),
         zone=str(node.data.get("zone") or "com.apple.CloudDocs"),
         is_app_library=(node_type == "app_library"),
+        direct_children_count=_opt_int(node.data.get("directChildrenCount")) if is_folder else None,
+        file_count=_opt_int(node.data.get("fileCount")) if is_folder else None,
+        asset_quota=_opt_int(node.data.get("assetQuota")) if is_folder else None,
     )
+
+
+def _folder_fingerprint_matches(remote: RemoteItem, cached: FolderFingerprint) -> bool:
+    """Return True only when all server-side subtree stats match the cached fingerprint."""
+    return (
+        remote.drivewsid == cached.drivewsid
+        and remote.etag is not None
+        and cached.etag is not None
+        and remote.etag == cached.etag
+        and remote.direct_children_count is not None
+        and remote.direct_children_count == cached.direct_children_count
+        and remote.file_count is not None
+        and remote.file_count == cached.file_count
+        and remote.asset_quota is not None
+        and remote.asset_quota == cached.asset_quota
+    )
+
+
+def _build_baseline_children_index(
+    baseline: dict[str, SyncRecord],
+) -> dict[str, list[SyncRecord]]:
+    by_parent: dict[str, list[SyncRecord]] = {}
+    for rel_path, rec in baseline.items():
+        parent = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        by_parent.setdefault(parent, []).append(rec)
+    return by_parent
 
 
 def create_pyicloud_service(
@@ -323,6 +362,11 @@ class PyiCloudDriveAdapter:
         self.scan_batch_size = max(1, scan_batch_size)
         self._drive_service: Any | None = None
         self._node_cache: dict[str, DriveNode] = {}
+        self._cache_lock = threading.Lock()
+        self._upload_locks_guard = threading.Lock()
+        self._upload_locks: dict[str, threading.Lock] = {}
+        self.last_scan_skipped_folders: int = 0
+        self.last_scan_empty_folders: int = 0
 
     @property
     def _drive(self) -> Any:
@@ -387,20 +431,53 @@ class PyiCloudDriveAdapter:
         path_filter: PathFilter,
         *,
         on_progress: ScanProgressCallback | None = None,
+        folder_cache: dict[str, FolderFingerprint] | None = None,
+        cached_baseline: dict[str, SyncRecord] | None = None,
     ) -> dict[str, RemoteItem]:
-        """Traverse iCloud Drive using batched + concurrent BFS folder fetches."""
-        self._node_cache.clear()
+        """Traverse iCloud Drive using batched + concurrent BFS with empty & incremental skips."""
+        with self._cache_lock:
+            self._node_cache.clear()
+        self.last_scan_skipped_folders = 0
+        self.last_scan_empty_folders = 0
+
         root = self._get_root(refresh=True)
         items: dict[str, RemoteItem] = {}
         seen_drivewsids: set[str] = set()
         pending: deque[tuple[str, DriveNode]] = deque()
         folders_scanned = 0
 
+        use_fast_cache = bool(folder_cache and cached_baseline)
+        baseline_children = (
+            _build_baseline_children_index(cached_baseline)
+            if use_fast_cache and cached_baseline is not None
+            else {}
+        )
+
         root_id = str(root.data.get("drivewsid") or "")
         if root_id:
             seen_drivewsids.add(root_id)
 
         drive = self._drive
+
+        def _hydrate_cached_subtree(folder_rel: str) -> None:
+            queue = deque([folder_rel])
+            while queue:
+                parent_rel = queue.popleft()
+                for rec in baseline_children.get(parent_rel, ()):
+                    is_dir = rec.item_type == "folder"
+                    if not path_filter.should_sync(rec.rel_path, is_dir=is_dir):
+                        continue
+                    items[rec.rel_path] = RemoteItem(
+                        rel_path=rec.rel_path,
+                        item_type=rec.item_type,
+                        remote_id=rec.remote_id or "",
+                        drivewsid=rec.remote_drivewsid or "",
+                        etag=rec.remote_etag,
+                        size=rec.remote_size or 0,
+                        mtime=rec.remote_mtime or 0.0,
+                    )
+                    if is_dir:
+                        queue.append(rec.rel_path)
 
         def _process_children(prefix: str, raw_children: list[dict[str, Any]]) -> None:
             for item_data in raw_children:
@@ -417,9 +494,25 @@ class PyiCloudDriveAdapter:
                 if not path_filter.should_sync(rel_path, is_dir=is_folder):
                     continue
 
-                self._node_cache[rel_path] = child
-                items[rel_path] = _node_to_remote_item(rel_path, child)
+                remote_item = _node_to_remote_item(rel_path, child)
+                with self._cache_lock:
+                    self._node_cache[rel_path] = child
+                items[rel_path] = remote_item
                 if is_folder:
+                    # Skip HTTP call entirely for empty folders
+                    if remote_item.direct_children_count == 0:
+                        self.last_scan_empty_folders += 1
+                        continue
+                    # Fast incremental scan: skip unchanged subtrees using cached fingerprint
+                    if (
+                        use_fast_cache
+                        and folder_cache is not None
+                        and rel_path in folder_cache
+                        and _folder_fingerprint_matches(remote_item, folder_cache[rel_path])
+                    ):
+                        self.last_scan_skipped_folders += 1
+                        _hydrate_cached_subtree(rel_path)
+                        continue
                     child_id = str(child.data.get("drivewsid") or "")
                     if child_id and child_id in seen_drivewsids:
                         continue
@@ -438,6 +531,8 @@ class PyiCloudDriveAdapter:
             pending.append(("", root))
 
         if not pending:
+            if on_progress is not None:
+                on_progress(folders_scanned, len(items), "/")
             return items
 
         with ThreadPoolExecutor(max_workers=self.scan_workers) as pool:
@@ -554,9 +649,25 @@ class PyiCloudDriveAdapter:
                 results.append((prefix, node, None))
         return results
 
+    def _get_cached_node(self, rel_path: str) -> DriveNode | None:
+        with self._cache_lock:
+            return self._node_cache.get(rel_path)
+
+    def _set_cached_node(self, rel_path: str, node: DriveNode) -> None:
+        with self._cache_lock:
+            self._node_cache[rel_path] = node
+
+    def _get_parent_lock(self, parent_rel: str) -> threading.Lock:
+        with self._upload_locks_guard:
+            lock = self._upload_locks.get(parent_rel)
+            if lock is None:
+                lock = threading.Lock()
+                self._upload_locks[parent_rel] = lock
+            return lock
+
     def download_file(self, remote: RemoteItem, dest_path: Path) -> None:
         """Download a remote file atomically to dest_path."""
-        node = self._node_cache.get(remote.rel_path) or self._resolve_node(remote.rel_path)
+        node = self._get_cached_node(remote.rel_path) or self._resolve_node(remote.rel_path)
         if node is None:
             raise FileNotFoundError(f"Remote file not found: {remote.rel_path}")
 
@@ -595,7 +706,7 @@ class PyiCloudDriveAdapter:
 
         for part in parts:
             built = f"{built}/{part}" if built else part
-            cached = self._node_cache.get(built)
+            cached = self._get_cached_node(built)
             if cached is not None and cached.type in ("folder", "app_library"):
                 current = cached
                 continue
@@ -606,7 +717,7 @@ class PyiCloudDriveAdapter:
                 existing = self._find_child(current, part, force=True)
             if existing is None:
                 raise ICloudSyncError(f"Created remote folder {built!r} but could not resolve it.")
-            self._node_cache[built] = existing
+            self._set_cached_node(built, existing)
             current = existing
 
         return _node_to_remote_item(norm, current)
@@ -621,83 +732,87 @@ class PyiCloudDriveAdapter:
         norm = rel_path.strip("/")
         parent_rel = PurePosixPath(norm).parent.as_posix()
         filename = PurePosixPath(norm).name
+        parent_key = "" if parent_rel in ("", ".") else parent_rel
 
-        if parent_rel in ("", "."):
-            parent_node = self._get_root(refresh=False)
-        else:
-            parent_node = self._node_cache.get(parent_rel)
-            if parent_node is None:
-                self.mkdir(parent_rel)
-                parent_node = self._node_cache[parent_rel]
+        with self._get_parent_lock(parent_key):
+            if not parent_key:
+                parent_node = self._get_root(refresh=False)
+            else:
+                parent_node = self._get_cached_node(parent_key)
+                if parent_node is None:
+                    self.mkdir(parent_key)
+                    parent_node = self._get_cached_node(parent_key)
+                if parent_node is None:
+                    raise ICloudSyncError(f"Could not resolve remote parent folder {parent_key!r}")
 
-        # If replacing an existing remote file, move the previous version to iCloud Trash first
-        # so pyicloud's add_file (allow_conflict=True) doesn't create duplicate "name 2.ext" files.
-        old_node: DriveNode | None = None
-        if existing is not None:
-            old_node = self._node_cache.get(norm) or self._find_child(
-                parent_node, filename, force=True
-            )
-        else:
-            old_node = self._find_child(parent_node, filename, force=False)
+            # If replacing an existing remote file, move the old version to iCloud Trash first
+            # so pyicloud's add_file (allow_conflict=True) avoids duplicate "name 2.ext" files.
+            old_node: DriveNode | None = None
+            if existing is not None:
+                old_node = self._get_cached_node(norm) or self._find_child(
+                    parent_node, filename, force=True
+                )
+            else:
+                old_node = self._find_child(parent_node, filename, force=False)
 
-        trashed_info: tuple[str, str] | None = None
-        if old_node is not None and old_node.type == "file":
-            resp: Any = _with_retry(lambda n=old_node: n.move_to_trash())
-            trashed_id = str(old_node.data.get("drivewsid") or "")
-            trashed_etag = str(old_node.data.get("etag") or "")
-            if isinstance(resp, dict):
-                items = resp.get("items") or []
-                if items and isinstance(items[0], dict):
-                    trashed_id = str(items[0].get("drivewsid") or trashed_id)
-                    trashed_etag = str(items[0].get("etag") or trashed_etag)
-            if trashed_id and trashed_etag:
-                trashed_info = (trashed_id, trashed_etag)
+            trashed_info: tuple[str, str] | None = None
+            if old_node is not None and old_node.type == "file":
+                resp: Any = _with_retry(lambda n=old_node: n.move_to_trash())
+                trashed_id = str(old_node.data.get("drivewsid") or "")
+                trashed_etag = str(old_node.data.get("etag") or "")
+                if isinstance(resp, dict):
+                    items = resp.get("items") or []
+                    if items and isinstance(items[0], dict):
+                        trashed_id = str(items[0].get("drivewsid") or trashed_id)
+                        trashed_etag = str(items[0].get("etag") or trashed_etag)
+                if trashed_id and trashed_etag:
+                    trashed_info = (trashed_id, trashed_etag)
 
-        st = local_path.stat()
+            st = local_path.stat()
 
-        def _upload_op() -> None:
-            with local_path.open("rb") as f:
-                parent_node.upload(f, mtime=st.st_mtime, ctime=st.st_ctime)
+            def _upload_op() -> None:
+                with local_path.open("rb") as f:
+                    parent_node.upload(f, mtime=st.st_mtime, ctime=st.st_ctime)
 
-        try:
-            _with_retry(_upload_op)
-        except Exception:
-            # Attempt best-effort recovery of the previous remote version on upload failure
-            if trashed_info is not None:
-                try:
-                    self._drive.recover_items_from_trash(trashed_info[0], trashed_info[1])
-                except Exception:
-                    LOGGER.warning(
-                        "Failed to recover previous remote version of %s from iCloud Trash",
-                        norm,
-                    )
-            raise
+            try:
+                _with_retry(_upload_op)
+            except Exception:
+                # Attempt best-effort recovery of the previous remote version on upload failure
+                if trashed_info is not None:
+                    try:
+                        self._drive.recover_items_from_trash(trashed_info[0], trashed_info[1])
+                    except Exception:
+                        LOGGER.warning(
+                            "Failed to recover previous remote version of %s from iCloud Trash",
+                            norm,
+                        )
+                raise
 
-        # Refresh parent to retrieve fresh docwsid/etag/mtime metadata
-        uploaded_node = self._find_child(parent_node, filename, force=True)
-        if uploaded_node is None:
-            # Small hydration retry if iCloud metadata lags briefly behind upload commit
-            time.sleep(1.5)
+            # Refresh parent to retrieve fresh docwsid/etag/mtime metadata
             uploaded_node = self._find_child(parent_node, filename, force=True)
+            if uploaded_node is None:
+                # Small hydration retry if iCloud metadata lags briefly behind upload commit
+                time.sleep(1.5)
+                uploaded_node = self._find_child(parent_node, filename, force=True)
 
-        if uploaded_node is None:
-            return RemoteItem(
-                rel_path=norm,
-                item_type="file",
-                remote_id=existing.remote_id if existing else "",
-                drivewsid=existing.drivewsid if existing else "",
-                etag=None,
-                size=st.st_size,
-                mtime=st.st_mtime,
-                zone=str(parent_node.data.get("zone") or "com.apple.CloudDocs"),
-            )
+            if uploaded_node is None:
+                return RemoteItem(
+                    rel_path=norm,
+                    item_type="file",
+                    remote_id=existing.remote_id if existing else "",
+                    drivewsid=existing.drivewsid if existing else "",
+                    etag=None,
+                    size=st.st_size,
+                    mtime=st.st_mtime,
+                    zone=str(parent_node.data.get("zone") or "com.apple.CloudDocs"),
+                )
 
-        self._node_cache[norm] = uploaded_node
-        return _node_to_remote_item(norm, uploaded_node)
+            self._set_cached_node(norm, uploaded_node)
+            return _node_to_remote_item(norm, uploaded_node)
 
     def delete(self, remote: RemoteItem, *, use_trash: bool = True) -> None:
         """Delete or move a remote item to iCloud Trash."""
-        node = self._node_cache.get(remote.rel_path) or self._resolve_node(remote.rel_path)
+        node = self._get_cached_node(remote.rel_path) or self._resolve_node(remote.rel_path)
         if node is None:
             LOGGER.info("Remote item %s already absent; nothing to delete", remote.rel_path)
             return
@@ -706,7 +821,8 @@ class PyiCloudDriveAdapter:
             _with_retry(lambda: node.move_to_trash())
         else:
             _with_retry(lambda: node.delete())
-        self._node_cache.pop(remote.rel_path, None)
+        with self._cache_lock:
+            self._node_cache.pop(remote.rel_path, None)
 
     def _find_child(self, parent: DriveNode, name: str, *, force: bool) -> DriveNode | None:
         try:
@@ -728,5 +844,5 @@ class PyiCloudDriveAdapter:
             if child is None:
                 return None
             current = child
-        self._node_cache[norm] = current
+        self._set_cached_node(norm, current)
         return current

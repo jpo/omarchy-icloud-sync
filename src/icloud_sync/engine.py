@@ -10,6 +10,7 @@ import shutil
 import socket
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,7 +29,7 @@ from icloud_sync.models import (
     SyncResult,
 )
 from icloud_sync.planner import plan_sync
-from icloud_sync.state import StateStore, SyncRecord, SyncRunInfo
+from icloud_sync.state import FolderFingerprint, StateStore, SyncRecord, SyncRunInfo
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +56,8 @@ class RemoteDriveBackend(Protocol):
         path_filter: PathFilter,
         *,
         on_progress: ScanProgressCallback | None = None,
+        folder_cache: dict[str, FolderFingerprint] | None = None,
+        cached_baseline: dict[str, SyncRecord] | None = None,
     ) -> dict[str, RemoteItem]:
         """Return all synced remote items keyed by normalized POSIX rel_path."""
         ...
@@ -228,6 +231,27 @@ def acquire_sync_lock(lock_path: Path | None = None, *, blocking: bool = False) 
             lock_file.close()
 
 
+@dataclass(slots=True)
+class _TransferOutcome:
+    """Result of executing a single transfer action on a worker thread (before SQLite commit)."""
+
+    record: SyncRecord | None = None
+    uploaded: str | None = None
+    downloaded: str | None = None
+    conflict: tuple[str, str] | None = None
+    skipped: tuple[str, str] | None = None
+
+
+_PARALLEL_KINDS = frozenset(
+    {
+        ActionKind.DOWNLOAD,
+        ActionKind.UPLOAD,
+        ActionKind.CONFLICT_KEEP_BOTH,
+        ActionKind.RECORD_ONLY,
+    }
+)
+
+
 class SyncEngine:
     """Executes two-way sync cycles between a local directory and a RemoteDriveBackend."""
 
@@ -245,6 +269,7 @@ class SyncEngine:
         self,
         *,
         dry_run: bool = False,
+        full_scan: bool = False,
         progress: SyncProgress | None = None,
     ) -> SyncResult:
         """Perform one complete 3-way sync pass."""
@@ -260,6 +285,8 @@ class SyncEngine:
         )
 
         baseline = self.state.get_all()
+        folder_cache = {} if full_scan else self.state.get_folder_cache()
+
         if progress and progress.on_phase:
             progress.on_phase("scan_local")
         local_items = scan_local_tree(local_dir, path_filter)
@@ -269,6 +296,8 @@ class SyncEngine:
         remote_items = self.remote.list_tree(
             path_filter,
             on_progress=progress.on_scan_remote if progress else None,
+            folder_cache=folder_cache if folder_cache else None,
+            cached_baseline=baseline if folder_cache else None,
         )
 
         if progress and progress.on_phase:
@@ -290,10 +319,24 @@ class SyncEngine:
 
         max_bytes = self.config.max_file_size_bytes
         total = len(actions)
+        completed = 0
 
-        for idx, action in enumerate(actions, start=1):
+        phase_mkdirs = [
+            a for a in actions if a.kind in (ActionKind.MKDIR_LOCAL, ActionKind.MKDIR_REMOTE)
+        ]
+        phase_transfers = [a for a in actions if a.kind in _PARALLEL_KINDS]
+        phase_deletes = [
+            a
+            for a in actions
+            if a.kind
+            in (ActionKind.DELETE_LOCAL, ActionKind.DELETE_REMOTE, ActionKind.FORGET_BASELINE)
+        ]
+
+        # Phase 1: Create parent directories sequentially shallowest-first
+        for action in phase_mkdirs:
+            completed += 1
             if progress and progress.on_action_start:
-                progress.on_action_start(idx, total, action)
+                progress.on_action_start(completed, total, action)
             err_msg: str | None = None
             try:
                 self._execute_action(action, local_dir, max_bytes, result)
@@ -302,7 +345,80 @@ class SyncEngine:
                 err_msg = str(exc)
                 result.errors.append((action.rel_path, err_msg))
             if progress and progress.on_action_done:
-                progress.on_action_done(idx, total, action, err_msg)
+                progress.on_action_done(completed, total, action, err_msg)
+
+        # Phase 2: Run file transfers in parallel (SQLite commits stay on main thread)
+        transfer_workers = max(1, self.config.transfer_workers)
+        if transfer_workers == 1 or len(phase_transfers) <= 1:
+            for action in phase_transfers:
+                completed += 1
+                if progress and progress.on_action_start:
+                    progress.on_action_start(completed, total, action)
+                err_msg = None
+                try:
+                    outcome = self._run_transfer_io(action, local_dir, max_bytes)
+                    self._commit_transfer_outcome(outcome, result)
+                except Exception as exc:
+                    LOGGER.exception("Sync action %s failed for %s", action.kind, action.rel_path)
+                    err_msg = str(exc)
+                    result.errors.append((action.rel_path, err_msg))
+                if progress and progress.on_action_done:
+                    progress.on_action_done(completed, total, action, err_msg)
+        else:
+            max_queued = transfer_workers * 4
+            pending_iter = iter(phase_transfers)
+            in_flight: dict[Future[_TransferOutcome], SyncAction] = {}
+            started_idx = completed
+
+            with ThreadPoolExecutor(max_workers=transfer_workers) as pool:
+                while True:
+                    while len(in_flight) < max_queued:
+                        nxt = next(pending_iter, None)
+                        if nxt is None:
+                            break
+                        started_idx += 1
+                        if progress and progress.on_action_start:
+                            progress.on_action_start(started_idx, total, nxt)
+                        fut = pool.submit(self._run_transfer_io, nxt, local_dir, max_bytes)
+                        in_flight[fut] = nxt
+
+                    if not in_flight:
+                        break
+
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        action = in_flight.pop(fut)
+                        completed += 1
+                        err_msg = None
+                        try:
+                            outcome = fut.result()
+                            self._commit_transfer_outcome(outcome, result)
+                        except Exception as exc:
+                            LOGGER.exception(
+                                "Sync action %s failed for %s", action.kind, action.rel_path
+                            )
+                            err_msg = str(exc)
+                            result.errors.append((action.rel_path, err_msg))
+                        if progress and progress.on_action_done:
+                            progress.on_action_done(completed, total, action, err_msg)
+
+        # Phase 3: Execute deletions sequentially deepest-first
+        for action in phase_deletes:
+            completed += 1
+            if progress and progress.on_action_start:
+                progress.on_action_start(completed, total, action)
+            err_msg = None
+            try:
+                self._execute_action(action, local_dir, max_bytes, result)
+            except Exception as exc:
+                LOGGER.exception("Sync action %s failed for %s", action.kind, action.rel_path)
+                err_msg = str(exc)
+                result.errors.append((action.rel_path, err_msg))
+            if progress and progress.on_action_done:
+                progress.on_action_done(completed, total, action, err_msg)
+
+        # Update folder fingerprint cache for fast subsequent scans
+        self._update_folder_cache(remote_items, result, full_scan=(full_scan or not folder_cache))
 
         status = "ok" if not result.errors else "error"
         error_msg = "; ".join(f"{p}: {m}" for p, m in result.errors[:5])
@@ -321,6 +437,205 @@ class SyncEngine:
             )
         )
         return result
+
+    def _update_folder_cache(
+        self,
+        remote_items: dict[str, RemoteItem],
+        result: SyncResult,
+        *,
+        full_scan: bool,
+    ) -> None:
+        """Persist fresh folder fingerprints and invalidate any folders mutated remotely."""
+        fingerprints: list[FolderFingerprint] = []
+        valid_folders: set[str] = set()
+        now = time.time()
+
+        for rel_path, item in remote_items.items():
+            if item.item_type != "folder":
+                continue
+            valid_folders.add(rel_path)
+            if (
+                item.etag is not None
+                and item.direct_children_count is not None
+                and item.file_count is not None
+                and item.asset_quota is not None
+            ):
+                fingerprints.append(
+                    FolderFingerprint(
+                        rel_path=rel_path,
+                        drivewsid=item.drivewsid,
+                        etag=item.etag,
+                        direct_children_count=item.direct_children_count,
+                        file_count=item.file_count,
+                        asset_quota=item.asset_quota,
+                        cached_at=now,
+                    )
+                )
+
+        if fingerprints:
+            self.state.save_folder_cache(fingerprints)
+        self.state.prune_folder_cache(valid_folders)
+
+        # Any folder touched by remote writes, errors, or skips must be re-fetched next scan
+        dirty_paths: set[str] = set()
+        for rel in (
+            *result.uploaded,
+            *result.mkdir_remote,
+            *result.deleted_remote,
+            *(p for p, _ in result.errors),
+            *(p for p, _ in result.skipped),
+        ):
+            dirty_paths.add(rel)
+        if dirty_paths:
+            self.state.invalidate_folder_cache(dirty_paths)
+
+        if full_scan and not result.errors:
+            self.state.record_full_scan_time()
+
+    def _run_transfer_io(
+        self,
+        action: SyncAction,
+        local_dir: Path,
+        max_bytes: int | None,
+    ) -> _TransferOutcome:
+        """Execute a file transfer or metadata-only action without touching SQLite."""
+        rel_path = action.rel_path
+        local_path = local_dir / PurePosixPath(rel_path)
+
+        if action.kind == ActionKind.DOWNLOAD:
+            assert action.remote_item is not None
+            if max_bytes is not None and action.remote_item.size > max_bytes:
+                return _TransferOutcome(
+                    skipped=(
+                        rel_path,
+                        f"remote size {action.remote_item.size} exceeds max_file_size_mb",
+                    )
+                )
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            self.remote.download_file(action.remote_item, local_path)
+            if action.remote_item.mtime > 0:
+                os.utime(local_path, (action.remote_item.mtime, action.remote_item.mtime))
+            st = local_path.stat()
+            return _TransferOutcome(
+                record=self._build_record(
+                    rel_path=rel_path,
+                    item_type="file",
+                    remote=action.remote_item,
+                    local_stat=st,
+                    sha256=compute_sha256(local_path),
+                ),
+                downloaded=rel_path,
+            )
+
+        if action.kind == ActionKind.UPLOAD:
+            assert action.local_item is not None
+            if max_bytes is not None and action.local_item.size > max_bytes:
+                return _TransferOutcome(
+                    skipped=(
+                        rel_path,
+                        f"local size {action.local_item.size} exceeds max_file_size_mb",
+                    )
+                )
+            remote_item = self.remote.upload_file(rel_path, local_path, action.remote_item)
+            st = local_path.stat()
+            return _TransferOutcome(
+                record=self._build_record(
+                    rel_path=rel_path,
+                    item_type="file",
+                    remote=remote_item,
+                    local_stat=st,
+                    sha256=compute_sha256(local_path),
+                ),
+                uploaded=rel_path,
+            )
+
+        if action.kind == ActionKind.CONFLICT_KEEP_BOTH:
+            assert action.remote_item is not None
+            if local_path.exists():
+                conflict_path = make_conflict_path(local_path)
+                shutil.move(str(local_path), str(conflict_path))
+                conflict_rel = conflict_path.relative_to(local_dir).as_posix()
+            else:
+                conflict_rel = ""
+
+            if action.remote_item.item_type == "folder":
+                local_path.mkdir(parents=True, exist_ok=True)
+                st = local_path.stat()
+                rec = self._build_record(
+                    rel_path=rel_path,
+                    item_type="folder",
+                    remote=action.remote_item,
+                    local_stat=st,
+                )
+            else:
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                self.remote.download_file(action.remote_item, local_path)
+                if action.remote_item.mtime > 0:
+                    os.utime(local_path, (action.remote_item.mtime, action.remote_item.mtime))
+                st = local_path.stat()
+                rec = self._build_record(
+                    rel_path=rel_path,
+                    item_type="file",
+                    remote=action.remote_item,
+                    local_stat=st,
+                    sha256=compute_sha256(local_path),
+                )
+            return _TransferOutcome(record=rec, conflict=(rel_path, conflict_rel))
+
+        if action.kind == ActionKind.RECORD_ONLY:
+            assert action.remote_item is not None
+            st = local_path.stat() if local_path.exists() else None
+            sha = (
+                compute_sha256(local_path)
+                if (action.item_type == "file" and local_path.is_file())
+                else None
+            )
+            return _TransferOutcome(
+                record=self._build_record(
+                    rel_path=rel_path,
+                    item_type=action.item_type,
+                    remote=action.remote_item,
+                    local_stat=st,
+                    sha256=sha,
+                )
+            )
+
+        raise ValueError(f"Unsupported transfer action: {action.kind}")
+
+    def _commit_transfer_outcome(self, outcome: _TransferOutcome, result: SyncResult) -> None:
+        if outcome.record is not None:
+            self.state.upsert(outcome.record)
+        if outcome.uploaded is not None:
+            result.uploaded.append(outcome.uploaded)
+        if outcome.downloaded is not None:
+            result.downloaded.append(outcome.downloaded)
+        if outcome.conflict is not None:
+            result.conflicts.append(outcome.conflict)
+        if outcome.skipped is not None:
+            result.skipped.append(outcome.skipped)
+
+    @staticmethod
+    def _build_record(
+        *,
+        rel_path: str,
+        item_type: str,
+        remote: RemoteItem,
+        local_stat: os.stat_result | None,
+        sha256: str | None = None,
+    ) -> SyncRecord:
+        return SyncRecord(
+            rel_path=rel_path,
+            item_type=item_type,  # type: ignore[arg-type]
+            remote_id=remote.remote_id,
+            remote_drivewsid=remote.drivewsid,
+            remote_etag=remote.etag,
+            remote_mtime=remote.mtime,
+            remote_size=remote.size,
+            local_mtime=local_stat.st_mtime if local_stat else None,
+            local_size=local_stat.st_size if (local_stat and item_type == "file") else 0,
+            local_sha256=sha256,
+            last_synced_at=time.time(),
+        )
 
     def _execute_action(
         self,

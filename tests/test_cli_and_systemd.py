@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from icloud_sync import cli, remote
 from icloud_sync.cli import app
-from icloud_sync.models import AuthRequiredError, ICloudSyncError
+from icloud_sync.models import AuthRequiredError, ICloudSyncError, RemoteItem
 from icloud_sync.state import StateStore
 from icloud_sync.systemd import render_unit_file
 
@@ -195,6 +195,70 @@ def test_enforce_session_timeout_injects_default_and_is_idempotent() -> None:
     assert api.session.request("GET", "https://example.com") == "ok"
     assert api.session.request("GET", "https://example.com", timeout=5.0) == "ok"
     assert recorded == [(10.0, 30.0), 5.0]
+
+
+def test_cli_du_sorts_and_displays_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    runner.invoke(
+        app,
+        [
+            "init",
+            "--apple-id",
+            "user@icloud.com",
+            "--password-ref",
+            "",
+            "--local-dir",
+            str(tmp_path / "iCloud"),
+            "--conflict-policy",
+            "keep-both",
+            "--delete-policy",
+            "trash",
+            "--poll-interval",
+            "300",
+            "--include-folder",
+            "",
+        ],
+    )
+
+    fake_items = [
+        RemoteItem(
+            rel_path="Small",
+            item_type="folder",
+            remote_id="1",
+            drivewsid="FOLDER::1",
+            direct_children_count=2,
+            file_count=5,
+            asset_quota=1024 * 1024,
+        ),
+        RemoteItem(
+            rel_path="Huge",
+            item_type="folder",
+            remote_id="2",
+            drivewsid="FOLDER::2",
+            direct_children_count=10,
+            file_count=50000,
+            asset_quota=5 * 1024 * 1024 * 1024,
+        ),
+    ]
+
+    class FakeAdapter:
+        @classmethod
+        def connect(cls, _cfg: object) -> FakeAdapter:
+            return cls()
+
+        def list_dir(self, _path: str) -> list[RemoteItem]:
+            return list(fake_items)
+
+    monkeypatch.setattr(cli, "PyiCloudDriveAdapter", FakeAdapter)
+
+    res = runner.invoke(app, ["du", "--sort", "files"])
+    assert res.exit_code == 0, res.stdout
+    assert "Huge" in res.stdout
+    assert "50,000" in res.stdout
+    assert "5.0 GiB" in res.stdout
+    assert res.stdout.index("Huge") < res.stdout.index("Small")
 
 
 def test_render_systemd_unit() -> None:

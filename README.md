@@ -92,7 +92,8 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync reauth` | Refresh 2FA session (~every 30 days) via 1Password or prompt and nudge daemon |
 | `icloud-sync logout` | Clear cached iCloud session cookies |
 | `icloud-sync ls [PATH]` | List files and folders in remote iCloud Drive |
-| `icloud-sync sync [--dry-run]` | Run a single two-way sync cycle |
+| `icloud-sync du [PATH]` | Show server-side file counts and storage usage for a remote folder |
+| `icloud-sync sync [--dry-run] [--full]` | Run a single two-way sync cycle (fast incremental scan by default) |
 | `icloud-sync daemon` | Run continuous local watcher + remote polling loop |
 | `icloud-sync status` | Show config, auth session age, tracked items, last sync, and service state |
 | `icloud-sync service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the `systemd --user` service |

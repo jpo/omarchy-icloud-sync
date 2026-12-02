@@ -11,6 +11,7 @@ from pyicloud.services.drive import DriveNode
 
 from icloud_sync.ignore import PathFilter
 from icloud_sync.remote import PyiCloudDriveAdapter
+from icloud_sync.state import FolderFingerprint, SyncRecord
 
 
 class _FakeResponse:
@@ -235,3 +236,130 @@ def test_scan_prunes_excluded_folders_and_guards_cycles() -> None:
     fetched_ids = [wsid for batch in drive.batch_calls for wsid in batch]
     assert "FOLDER::skip" not in fetched_ids
     assert fetched_ids.count("FOLDER::keep") == 1
+
+
+def test_empty_folders_are_not_fetched_over_network() -> None:
+    tree = {
+        "FOLDER::root": _folder_entry(
+            "FOLDER::root",
+            "root",
+            [
+                {
+                    "drivewsid": "FOLDER::empty",
+                    "docwsid": "empty",
+                    "name": "Empty",
+                    "type": "FOLDER",
+                    "directChildrenCount": 0,
+                    "fileCount": 0,
+                    "assetQuota": 0,
+                },
+                {
+                    "drivewsid": "FOLDER::nonempty",
+                    "docwsid": "nonempty",
+                    "name": "NonEmpty",
+                    "type": "FOLDER",
+                    "directChildrenCount": 1,
+                    "fileCount": 1,
+                    "assetQuota": 42,
+                },
+            ],
+        ),
+        "FOLDER::nonempty": _folder_entry(
+            "FOLDER::nonempty", "NonEmpty", [_file_entry("FILE::f1", "a.txt")]
+        ),
+    }
+    drive = _FakeDriveService(tree)
+    adapter = PyiCloudDriveAdapter(_make_api(drive), scan_workers=2, scan_batch_size=10)
+
+    items = adapter.list_tree(PathFilter())
+    assert "Empty" in items
+    assert "NonEmpty/a.txt" in items
+    assert adapter.last_scan_empty_folders == 1
+    fetched_ids = [wsid for batch in drive.batch_calls for wsid in batch]
+    assert "FOLDER::empty" not in fetched_ids
+    assert fetched_ids == ["FOLDER::nonempty"]
+
+
+def test_fast_incremental_scan_hydrates_unchanged_subtrees_from_cache() -> None:
+    tree = {
+        "FOLDER::root": _folder_entry(
+            "FOLDER::root",
+            "root",
+            [
+                {
+                    "drivewsid": "FOLDER::huge",
+                    "docwsid": "huge",
+                    "name": "Huge",
+                    "type": "FOLDER",
+                    "etag": "etag-huge-1",
+                    "directChildrenCount": 1,
+                    "fileCount": 2,
+                    "assetQuota": 500,
+                },
+                {
+                    "drivewsid": "FOLDER::changed",
+                    "docwsid": "changed",
+                    "name": "Changed",
+                    "type": "FOLDER",
+                    "etag": "etag-changed-2",
+                    "directChildrenCount": 1,
+                    "fileCount": 1,
+                    "assetQuota": 99,
+                },
+            ],
+        ),
+        "FOLDER::changed": _folder_entry(
+            "FOLDER::changed", "Changed", [_file_entry("FILE::new", "new.txt", size=99)]
+        ),
+    }
+    drive = _FakeDriveService(tree)
+    adapter = PyiCloudDriveAdapter(_make_api(drive), scan_workers=2, scan_batch_size=10)
+
+    folder_cache = {
+        "Huge": FolderFingerprint(
+            rel_path="Huge",
+            drivewsid="FOLDER::huge",
+            etag="etag-huge-1",
+            direct_children_count=1,
+            file_count=2,
+            asset_quota=500,
+        ),
+        "Changed": FolderFingerprint(
+            rel_path="Changed",
+            drivewsid="FOLDER::changed",
+            etag="etag-changed-1",
+            direct_children_count=1,
+            file_count=1,
+            asset_quota=50,
+        ),
+    }
+    cached_baseline = {
+        "Huge": SyncRecord(rel_path="Huge", item_type="folder", remote_drivewsid="FOLDER::huge"),
+        "Huge/sub": SyncRecord(
+            rel_path="Huge/sub", item_type="folder", remote_drivewsid="FOLDER::sub"
+        ),
+        "Huge/sub/a.txt": SyncRecord(
+            rel_path="Huge/sub/a.txt",
+            item_type="file",
+            remote_id="doc-a",
+            remote_drivewsid="FILE::a",
+            remote_etag="e-a",
+            remote_size=250,
+            remote_mtime=1700000000.0,
+        ),
+    }
+
+    items = adapter.list_tree(
+        PathFilter(),
+        folder_cache=folder_cache,
+        cached_baseline=cached_baseline,
+    )
+
+    assert adapter.last_scan_skipped_folders == 1
+    assert "Huge/sub" in items
+    assert "Huge/sub/a.txt" in items
+    assert items["Huge/sub/a.txt"].size == 250
+    assert "Changed/new.txt" in items
+    fetched_ids = [wsid for batch in drive.batch_calls for wsid in batch]
+    assert "FOLDER::huge" not in fetched_ids
+    assert fetched_ids == ["FOLDER::changed"]

@@ -412,6 +412,92 @@ def list_remote(
     console.print(table)
 
 
+@app.command("du")
+def disk_usage(
+    path: Annotated[str, typer.Argument(help="Remote iCloud Drive folder path")] = "",
+    sort_by: Annotated[
+        str, typer.Option("--sort", "-s", help="Sort by 'size', 'files', or 'name'")
+    ] = "size",
+    limit: Annotated[
+        int, typer.Option("--limit", "-n", help="Maximum rows to display (0 = all)")
+    ] = 30,
+    config_path: Annotated[Path | None, typer.Option("--config", help="Custom config path")] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
+) -> None:
+    """Show server-side file counts and storage usage for a remote iCloud Drive folder."""
+    _configure_logging(verbose)
+    if sort_by not in ("size", "files", "name"):
+        console.print("[red]Error:[/red] --sort must be one of 'size', 'files', or 'name'.")
+        raise typer.Exit(code=1)
+
+    cfg = _load_config_or_exit(config_path)
+    try:
+        adapter = PyiCloudDriveAdapter.connect(cfg)
+        items = adapter.list_dir(path)
+    except (AuthRequiredError, ICloudSyncError, FileNotFoundError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    def _item_bytes(item: object) -> int:
+        from icloud_sync.models import RemoteItem
+
+        assert isinstance(item, RemoteItem)
+        if item.item_type == "folder":
+            return item.asset_quota or 0
+        return item.size
+
+    def _item_files(item: object) -> int:
+        from icloud_sync.models import RemoteItem
+
+        assert isinstance(item, RemoteItem)
+        if item.item_type == "folder":
+            return item.file_count if item.file_count is not None else 0
+        return 1
+
+    if sort_by == "size":
+        items.sort(key=lambda i: (-_item_bytes(i), -_item_files(i), i.rel_path.lower()))
+    elif sort_by == "files":
+        items.sort(key=lambda i: (-_item_files(i), -_item_bytes(i), i.rel_path.lower()))
+    else:
+        items.sort(key=lambda i: i.rel_path.lower())
+
+    total_bytes = sum(_item_bytes(i) for i in items)
+    total_files = sum(_item_files(i) for i in items)
+    shown = items[:limit] if limit > 0 else items
+
+    table = Table(title=f"iCloud Drive Usage: /{path.strip('/')}")
+    table.add_column("Type", style="cyan", width=8)
+    table.add_column("Files", justify="right", width=10)
+    table.add_column("Direct", justify="right", width=8)
+    table.add_column("Size", justify="right", width=11)
+    table.add_column("Name", style="bold")
+
+    for item in shown:
+        kind = "app" if item.is_app_library else item.item_type
+        files_str = (
+            "-"
+            if (item.item_type == "folder" and item.file_count is None)
+            else f"{_item_files(item):,}"
+        )
+        direct_str = (
+            "-" if item.direct_children_count is None else f"{item.direct_children_count:,}"
+        )
+        size_str = (
+            "-"
+            if (item.item_type == "folder" and item.asset_quota is None)
+            else _format_size(_item_bytes(item))
+        )
+        name = item.rel_path.rsplit("/", 1)[-1]
+        table.add_row(kind, files_str, direct_str, size_str, name)
+
+    console.print(table)
+    truncated = f" (showing top {len(shown)} of {len(items)})" if len(shown) < len(items) else ""
+    console.print(
+        f"[bold]Total:[/bold] {total_files:,} files, {_format_size(total_bytes)} "
+        f"across {len(items)} entries{truncated}"
+    )
+
+
 def _truncate_path(path: str, max_len: int = 56) -> str:
     if len(path) <= max_len:
         return path
@@ -422,6 +508,10 @@ def _truncate_path(path: str, max_len: int = 56) -> str:
 def sync(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", "-n", help="Preview changes without applying")
+    ] = False,
+    full: Annotated[
+        bool,
+        typer.Option("--full", help="Force full deep remote scan (ignore cached folder stats)"),
     ] = False,
     quiet: Annotated[
         bool, typer.Option("--quiet", "-q", help="Suppress live progress display")
@@ -440,7 +530,7 @@ def sync(
             if not show_progress:
                 adapter = PyiCloudDriveAdapter.connect(cfg)
                 engine = SyncEngine(cfg, state, adapter)
-                result = engine.run_sync(dry_run=dry_run)
+                result = engine.run_sync(dry_run=dry_run, full_scan=full)
             else:
                 with Progress(
                     SpinnerColumn(),
@@ -455,13 +545,18 @@ def sync(
                         "Connecting to iCloud Drive...", total=None
                     )
                     transfer_task: TaskID | None = None
+                    adapter: PyiCloudDriveAdapter | None = None
 
                     def _on_phase(phase: str) -> None:
                         if scan_task is None:
                             return
                         labels = {
                             "scan_local": "Scanning local directory...",
-                            "scan_remote": "Scanning iCloud Drive...",
+                            "scan_remote": (
+                                "Scanning iCloud Drive (full)..."
+                                if full
+                                else "Scanning iCloud Drive..."
+                            ),
                             "plan": "Computing 3-way sync plan...",
                         }
                         if phase in labels:
@@ -485,9 +580,18 @@ def sync(
                         if scan_task is not None:
                             progress_bar.remove_task(scan_task)
                             scan_task = None
+                        extras: list[str] = []
+                        if adapter is not None:
+                            if adapter.last_scan_skipped_folders:
+                                extras.append(
+                                    f"{adapter.last_scan_skipped_folders} unchanged skipped"
+                                )
+                            if adapter.last_scan_empty_folders:
+                                extras.append(f"{adapter.last_scan_empty_folders} empty skipped")
+                        extra_str = f" [{', '.join(extras)}]" if extras else ""
                         progress_bar.console.print(
-                            f"Scanned {local_count} local items and {remote_count} remote items "
-                            f"({len(actions)} action(s) planned)."
+                            f"Scanned {local_count} local items and {remote_count} remote items"
+                            f"{extra_str} ({len(actions)} action(s) planned)."
                         )
                         if not dry_run and actions:
                             transfer_task = progress_bar.add_task(
@@ -522,6 +626,7 @@ def sync(
                     engine = SyncEngine(cfg, state, adapter)
                     result = engine.run_sync(
                         dry_run=dry_run,
+                        full_scan=full,
                         progress=SyncProgress(
                             on_phase=_on_phase,
                             on_scan_remote=_on_scan_remote,

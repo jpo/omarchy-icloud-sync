@@ -49,6 +49,9 @@ class RemoteItem:
     mtime: float = 0.0
     zone: str = "com.apple.CloudDocs"
     is_app_library: bool = False
+    direct_children_count: int | None = None
+    file_count: int | None = None
+    asset_quota: int | None = None
 
 
 class ActionKind(StrEnum):

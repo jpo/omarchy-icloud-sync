@@ -140,7 +140,9 @@ class SyncDaemon:
                 try:
                     remote = self.remote_factory(self.config)
                     engine = SyncEngine(self.config, state, remote)
-                    result = engine.run_sync(dry_run=False)
+                    last_full = state.get_last_full_scan_time()
+                    need_full = last_full is None or (time.time() - last_full) >= 86400.0
+                    result = engine.run_sync(dry_run=False, full_scan=need_full)
                 except AuthRequiredError as exc:
                     LOGGER.error("Authentication required: %s", exc)
                     state.record_run(

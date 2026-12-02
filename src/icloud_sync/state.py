@@ -44,6 +44,19 @@ class SyncRunInfo:
     message: str = ""
 
 
+@dataclass(slots=True)
+class FolderFingerprint:
+    """Server-side folder stats cached for fast incremental subtree skipping."""
+
+    rel_path: str
+    drivewsid: str
+    etag: str | None = None
+    direct_children_count: int | None = None
+    file_count: int | None = None
+    asset_quota: int | None = None
+    cached_at: float = 0.0
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS items (
     rel_path TEXT PRIMARY KEY,
@@ -76,6 +89,16 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS folder_cache (
+    rel_path TEXT PRIMARY KEY,
+    drivewsid TEXT NOT NULL,
+    etag TEXT,
+    direct_children_count INTEGER,
+    file_count INTEGER,
+    asset_quota INTEGER,
+    cached_at REAL NOT NULL
 );
 """
 
@@ -258,3 +281,96 @@ class StateStore:
             return float(raw)
         except ValueError:
             return None
+
+    def record_full_scan_time(self, ts: float | None = None) -> float:
+        """Record the timestamp of the most recent full remote scan."""
+        value = ts if ts is not None else time.time()
+        self.set_meta("last_full_scan_at", f"{value:.3f}")
+        return value
+
+    def get_last_full_scan_time(self) -> float | None:
+        """Return the Unix timestamp of the last full remote scan, or None."""
+        raw = self.get_meta("last_full_scan_at")
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    def get_folder_cache(self) -> dict[str, FolderFingerprint]:
+        """Return all cached folder fingerprints keyed by rel_path."""
+        rows = self._conn.execute("SELECT * FROM folder_cache").fetchall()
+        return {
+            row["rel_path"]: FolderFingerprint(
+                rel_path=row["rel_path"],
+                drivewsid=row["drivewsid"],
+                etag=row["etag"],
+                direct_children_count=row["direct_children_count"],
+                file_count=row["file_count"],
+                asset_quota=row["asset_quota"],
+                cached_at=row["cached_at"],
+            )
+            for row in rows
+        }
+
+    def save_folder_cache(self, fingerprints: list[FolderFingerprint]) -> None:
+        """Upsert folder fingerprints in a single transaction."""
+        now = time.time()
+        self._conn.executemany(
+            """
+            INSERT INTO folder_cache (
+                rel_path, drivewsid, etag, direct_children_count,
+                file_count, asset_quota, cached_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rel_path) DO UPDATE SET
+                drivewsid=excluded.drivewsid,
+                etag=excluded.etag,
+                direct_children_count=excluded.direct_children_count,
+                file_count=excluded.file_count,
+                asset_quota=excluded.asset_quota,
+                cached_at=excluded.cached_at
+            """,
+            [
+                (
+                    fp.rel_path,
+                    fp.drivewsid,
+                    fp.etag,
+                    fp.direct_children_count,
+                    fp.file_count,
+                    fp.asset_quota,
+                    fp.cached_at or now,
+                )
+                for fp in fingerprints
+            ],
+        )
+        self._conn.commit()
+
+    def invalidate_folder_cache(self, rel_paths: set[str]) -> None:
+        """Remove specific folders and all their ancestor folders from folder_cache."""
+        if not rel_paths:
+            return
+        to_delete: set[str] = set()
+        for rel in rel_paths:
+            parts = rel.strip("/").split("/")
+            for i in range(1, len(parts) + 1):
+                to_delete.add("/".join(parts[:i]))
+        self._conn.executemany(
+            "DELETE FROM folder_cache WHERE rel_path = ?",
+            [(p,) for p in to_delete],
+        )
+        self._conn.commit()
+
+    def prune_folder_cache(self, valid_folder_paths: set[str]) -> None:
+        """Remove cached folder entries that no longer exist."""
+        existing = {
+            row["rel_path"]
+            for row in self._conn.execute("SELECT rel_path FROM folder_cache").fetchall()
+        }
+        stale = existing - valid_folder_paths
+        if stale:
+            self._conn.executemany(
+                "DELETE FROM folder_cache WHERE rel_path = ?",
+                [(p,) for p in stale],
+            )
+            self._conn.commit()

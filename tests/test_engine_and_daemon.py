@@ -75,6 +75,8 @@ class FakeRemoteDrive:
         path_filter: PathFilter,
         *,
         on_progress=None,
+        folder_cache=None,
+        cached_baseline=None,
     ) -> dict[str, RemoteItem]:
         out: dict[str, RemoteItem] = {}
         folders = 0
@@ -285,3 +287,27 @@ def test_sync_engine_emits_progress_callbacks(tmp_path: Path) -> None:
     assert plan_summary == [(0, 2, 2)]
     assert started == ["docs", "docs/hello.txt"]
     assert finished == [("docs", None), ("docs/hello.txt", None)]
+
+
+def test_parallel_transfers_download_and_upload_many_files(tmp_path: Path) -> None:
+    local_dir = tmp_path / "iCloud"
+    local_dir.mkdir()
+    remote = FakeRemoteDrive()
+
+    for i in range(12):
+        remote.put_file(f"batch/r_{i}.txt", f"remote-{i}".encode(), mtime=1700000000.0 + i)
+        (local_dir / f"l_{i}.txt").write_text(f"local-{i}", encoding="utf-8")
+
+    cfg = SyncConfig(apple_id="test@icloud.com", local_dir=local_dir, transfer_workers=4)
+    with StateStore(tmp_path / "state.db") as state:
+        res = SyncEngine(cfg, state, remote).run_sync()
+        assert not res.errors
+        assert len(res.downloaded) == 12
+        assert len(res.uploaded) == 12
+        files, folders = state.count_items()
+        assert files == 24
+        assert folders == 1
+
+    for i in range(12):
+        assert (local_dir / "batch" / f"r_{i}.txt").read_text(encoding="utf-8") == f"remote-{i}"
+        assert remote.nodes[f"l_{i}.txt"].content == f"local-{i}".encode()
