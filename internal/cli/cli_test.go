@@ -1,0 +1,72 @@
+package cli_test
+
+import (
+	"bytes"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jpo/icloud-sync/internal/cli"
+	"github.com/jpo/icloud-sync/internal/systemd"
+)
+
+func TestCLIVersionInitAndStatus(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	// version
+	var out bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"version"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("version failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "icloud-sync "+cli.Version) {
+		t.Errorf("unexpected version output: %q", out.String())
+	}
+
+	// init non-interactive via flags
+	out.Reset()
+	cmd = cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{
+		"init",
+		"--apple-id", "bob@icloud.com",
+		"--password-ref", "op://Personal/Apple ID/password",
+		"--local-dir", filepath.Join(tmp, "iCloud"),
+		"--conflict-policy", "keep-both",
+		"--delete-policy", "trash",
+		"--poll-interval", "300",
+		"--include-folder", "Documents",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Saved configuration to") {
+		t.Errorf("unexpected init output: %q", out.String())
+	}
+
+	// status
+	out.Reset()
+	cmd = cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"status"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("status failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "bob@icloud.com") {
+		t.Errorf("expected Apple ID in status output:\n%s", out.String())
+	}
+}
+
+func TestSystemdUnitRendering(t *testing.T) {
+	unit := systemd.RenderUnitFile("/usr/local/bin/icloud-sync daemon")
+	if !strings.Contains(unit, "ExecStart=/usr/local/bin/icloud-sync daemon") {
+		t.Errorf("unexpected unit file:\n%s", unit)
+	}
+	if strings.Contains(unit, "PYTHONUNBUFFERED") {
+		t.Errorf("did not expect Python env var in Go unit file:\n%s", unit)
+	}
+}

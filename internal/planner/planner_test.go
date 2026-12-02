@@ -1,0 +1,150 @@
+package planner_test
+
+import (
+	"testing"
+
+	"github.com/jpo/icloud-sync/internal/config"
+	"github.com/jpo/icloud-sync/internal/models"
+	"github.com/jpo/icloud-sync/internal/planner"
+	"github.com/jpo/icloud-sync/internal/state"
+)
+
+func strPtr(s string) *string  { return &s }
+func f64Ptr(f float64) *float64 { return &f }
+func i64Ptr(i int64) *int64    { return &i }
+
+func TestPlanSyncUntrackedAndConflicts(t *testing.T) {
+	local := map[string]models.LocalItem{
+		"only-local.txt": {RelPath: "only-local.txt", ItemType: models.ItemTypeFile, Size: 10, Mtime: 100},
+		"same.txt":       {RelPath: "same.txt", ItemType: models.ItemTypeFile, Size: 20, Mtime: 200},
+		"diff.txt":       {RelPath: "diff.txt", ItemType: models.ItemTypeFile, Size: 30, Mtime: 300},
+	}
+	remote := map[string]models.RemoteItem{
+		"only-remote.txt": {RelPath: "only-remote.txt", ItemType: models.ItemTypeFile, RemoteID: "r1", Size: 15, Mtime: 150},
+		"same.txt":        {RelPath: "same.txt", ItemType: models.ItemTypeFile, RemoteID: "r2", Size: 20, Mtime: 201},
+		"diff.txt":        {RelPath: "diff.txt", ItemType: models.ItemTypeFile, RemoteID: "r3", Size: 40, Mtime: 300},
+	}
+
+	actions := planner.PlanSync(nil, local, remote, planner.Options{
+		ConflictPolicy: config.ConflictKeepBoth,
+		DeletePolicy:   config.DeleteTrash,
+	})
+	byPath := map[string]models.ActionKind{}
+	for _, a := range actions {
+		byPath[a.RelPath] = a.Kind
+	}
+	if byPath["only-local.txt"] != models.ActionUpload {
+		t.Errorf("only-local.txt = %s, want upload", byPath["only-local.txt"])
+	}
+	if byPath["only-remote.txt"] != models.ActionDownload {
+		t.Errorf("only-remote.txt = %s, want download", byPath["only-remote.txt"])
+	}
+	if byPath["same.txt"] != models.ActionRecordOnly {
+		t.Errorf("same.txt = %s, want record_only", byPath["same.txt"])
+	}
+	if byPath["diff.txt"] != models.ActionConflictKeepBoth {
+		t.Errorf("diff.txt = %s, want conflict_keep_both", byPath["diff.txt"])
+	}
+}
+
+func TestPlanSyncPreservesModifiedWhenOtherSideDeletes(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"a.txt": {
+			RelPath: "a.txt", ItemType: models.ItemTypeFile,
+			RemoteID: strPtr("r1"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(10), RemoteMtime: f64Ptr(100),
+			LocalSize: i64Ptr(10), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("abc"),
+		},
+		"b.txt": {
+			RelPath: "b.txt", ItemType: models.ItemTypeFile,
+			RemoteID: strPtr("r2"), RemoteETag: strPtr("e2"), RemoteSize: i64Ptr(10), RemoteMtime: f64Ptr(100),
+			LocalSize: i64Ptr(10), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("def"),
+		},
+		"AppLib": {
+			RelPath: "AppLib", ItemType: models.ItemTypeFolder,
+			RemoteID: strPtr("app1"),
+		},
+	}
+	// a.txt deleted locally, modified remotely -> preserve remote (download)
+	// b.txt deleted remotely, modified locally -> preserve local (upload)
+	// AppLib deleted locally -> must NOT delete remote app library
+	local := map[string]models.LocalItem{
+		"b.txt": {RelPath: "b.txt", ItemType: models.ItemTypeFile, Size: 12, Mtime: 200},
+	}
+	remote := map[string]models.RemoteItem{
+		"a.txt":  {RelPath: "a.txt", ItemType: models.ItemTypeFile, RemoteID: "r1", ETag: strPtr("e1-new"), Size: 10, Mtime: 200},
+		"AppLib": {RelPath: "AppLib", ItemType: models.ItemTypeFolder, RemoteID: "app1", IsAppLibrary: true},
+	}
+
+	actions := planner.PlanSync(base, local, remote, planner.Options{
+		ConflictPolicy: config.ConflictKeepBoth,
+		DeletePolicy:   config.DeleteTrash,
+	})
+	byPath := map[string]models.ActionKind{}
+	for _, a := range actions {
+		byPath[a.RelPath] = a.Kind
+	}
+	if byPath["a.txt"] != models.ActionDownload {
+		t.Errorf("a.txt = %s, want download", byPath["a.txt"])
+	}
+	if byPath["b.txt"] != models.ActionUpload {
+		t.Errorf("b.txt = %s, want upload", byPath["b.txt"])
+	}
+	if _, exists := byPath["AppLib"]; exists {
+		t.Errorf("AppLib should not be deleted remotely, got %s", byPath["AppLib"])
+	}
+}
+
+func TestPlanSyncHashAvoidsFalsePositiveOnMtimeDrift(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"note.md": {
+			RelPath: "note.md", ItemType: models.ItemTypeFile,
+			RemoteID: strPtr("r1"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(10), RemoteMtime: f64Ptr(100),
+			LocalSize: i64Ptr(10), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("samehash"),
+		},
+	}
+	local := map[string]models.LocalItem{
+		"note.md": {RelPath: "note.md", ItemType: models.ItemTypeFile, Size: 10, Mtime: 500},
+	}
+	remote := map[string]models.RemoteItem{
+		"note.md": {RelPath: "note.md", ItemType: models.ItemTypeFile, RemoteID: "r1", ETag: strPtr("e1"), Size: 10, Mtime: 100},
+	}
+	actions := planner.PlanSync(base, local, remote, planner.Options{
+		HashFn: func(*models.LocalItem) (string, error) { return "samehash", nil },
+	})
+	if len(actions) != 0 {
+		t.Fatalf("expected 0 actions when SHA-256 matches, got %+v", actions)
+	}
+}
+
+func TestPlanSyncActionOrdering(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"old":       {RelPath: "old", ItemType: models.ItemTypeFolder},
+		"old/f.txt": {RelPath: "old/f.txt", ItemType: models.ItemTypeFile, LocalSize: i64Ptr(5), LocalMtime: f64Ptr(10)},
+	}
+	local := map[string]models.LocalItem{
+		"old":       {RelPath: "old", ItemType: models.ItemTypeFolder},
+		"old/f.txt": {RelPath: "old/f.txt", ItemType: models.ItemTypeFile, Size: 5, Mtime: 10},
+	}
+	remote := map[string]models.RemoteItem{
+		"new":       {RelPath: "new", ItemType: models.ItemTypeFolder, RemoteID: "d1"},
+		"new/g.txt": {RelPath: "new/g.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", Size: 5, Mtime: 10},
+	}
+	actions := planner.PlanSync(base, local, remote, planner.Options{DeletePolicy: config.DeleteHard})
+	wantOrder := []models.ActionKind{
+		models.ActionMkdirLocal,
+		models.ActionDownload,
+		models.ActionDeleteLocal, // file first
+		models.ActionDeleteLocal, // folder second
+	}
+	if len(actions) != len(wantOrder) {
+		t.Fatalf("got %d actions, want %d", len(actions), len(wantOrder))
+	}
+	for i, w := range wantOrder {
+		if actions[i].Kind != w {
+			t.Errorf("action[%d] = %s (%s), want %s", i, actions[i].Kind, actions[i].RelPath, w)
+		}
+	}
+	if actions[2].RelPath != "old/f.txt" || actions[3].RelPath != "old" {
+		t.Errorf("deletes not deepest-first: %s then %s", actions[2].RelPath, actions[3].RelPath)
+	}
+}

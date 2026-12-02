@@ -1,29 +1,10 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-.venv/
-venv/
-ENV/
-env/
-
-# Packaging / build
-build/
-dist/
-wheels/
-*.egg-info/
-*.egg
-
-# Tooling & test caches
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
-.coverage.*
-coverage.xml
-htmlcov/
+# Go build artifacts
+/bin/
+/icloud-sync
+*.exe
+*.test
+*.out
+coverage.txt
 
 # Local state, databases, sessions, and secrets
 *.db
@@ -31,8 +12,8 @@ htmlcov/
 *.db-wal
 *.sqlite*
 *.lock
-!uv.lock
 *.session
+*.session.json
 *.cookiejar
 .env
 .env.*

@@ -1,0 +1,1339 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/jpo/icloud-sync/internal/config"
+	"github.com/jpo/icloud-sync/internal/ignore"
+	"github.com/jpo/icloud-sync/internal/models"
+	"github.com/jpo/icloud-sync/internal/planner"
+	"github.com/jpo/icloud-sync/internal/state"
+)
+
+const ExpandSubtreeThreshold = 500
+
+type ScanProgressCallback func(foldersScanned, itemsFound int, currentPath string)
+type StatusCallback func(msg string)
+
+// SyncProgress provides optional callbacks invoked during a sync run.
+type SyncProgress struct {
+	OnPhase        func(phase string)
+	OnScanRemote   ScanProgressCallback
+	OnStatus       StatusCallback
+	OnPlanReady    func(localCount, remoteCount int, actions []models.SyncAction)
+	OnActionStart  func(idx, total int, action models.SyncAction)
+	OnActionDone   func(idx, total int, action models.SyncAction, err error)
+	OnSubtreeStart func(idx, total int, unitRel string, estFiles *int)
+	OnSubtreeDone  func(idx, total int, unitRel string, unitResult *models.SyncResult)
+}
+
+// ListTreeOptions configures remote tree/subtree scanning.
+type ListTreeOptions struct {
+	OnProgress     ScanProgressCallback
+	OnStatus       StatusCallback
+	FolderCache    map[string]state.FolderFingerprint
+	CachedBaseline map[string]state.SyncRecord
+}
+
+// RemoteDriveBackend is the core interface implemented by the iCloud Drive adapter and test fakes.
+type RemoteDriveBackend interface {
+	ListTree(ctx context.Context, pathFilter *ignore.PathFilter, opts ListTreeOptions) (map[string]models.RemoteItem, error)
+	DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error
+	UploadFile(ctx context.Context, relPath string, localPath string, existing *models.RemoteItem) (models.RemoteItem, error)
+	Mkdir(ctx context.Context, relPath string) (models.RemoteItem, error)
+	Delete(ctx context.Context, remote models.RemoteItem, useTrash bool) error
+}
+
+// StreamingDriveBackend is an optional extension enabling smallest-first checkpointed per-subtree sync.
+type StreamingDriveBackend interface {
+	RemoteDriveBackend
+	ListRootEntries(ctx context.Context, pathFilter *ignore.PathFilter) (map[string]models.RemoteItem, error)
+	ListDirectChildren(ctx context.Context, relPath string, pathFilter *ignore.PathFilter) (map[string]models.RemoteItem, error)
+	ListSubtree(ctx context.Context, rootRelPath string, pathFilter *ignore.PathFilter, opts ListTreeOptions) (map[string]models.RemoteItem, error)
+}
+
+// FolderFingerprintMatches returns true only when all server-side subtree stats match.
+func FolderFingerprintMatches(remote models.RemoteItem, cached state.FolderFingerprint) bool {
+	return remote.DrivewsID == cached.DrivewsID &&
+		remote.ETag != nil && cached.ETag != nil && *remote.ETag == *cached.ETag &&
+		remote.DirectChildrenCount != nil && cached.DirectChildrenCount != nil && *remote.DirectChildrenCount == *cached.DirectChildrenCount &&
+		remote.FileCount != nil && cached.FileCount != nil && *remote.FileCount == *cached.FileCount &&
+		remote.AssetQuota != nil && cached.AssetQuota != nil && *remote.AssetQuota == *cached.AssetQuota
+}
+
+// ComputeSHA256 computes the hex SHA-256 digest of a file.
+func ComputeSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ScanLocalTree walks localDir and returns filtered LocalItem snapshots.
+func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]models.LocalItem, error) {
+	items := make(map[string]models.LocalItem)
+	info, err := os.Stat(localDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return items, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return items, nil
+	}
+
+	err = filepath.WalkDir(localDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if p == localDir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		relOS, err := filepath.Rel(localDir, p)
+		if err != nil {
+			return nil
+		}
+		rel := filepath.ToSlash(relOS)
+		if d.IsDir() {
+			if !pathFilter.ShouldSync(rel, true) {
+				return filepath.SkipDir
+			}
+			st, err := os.Stat(p)
+			if err != nil {
+				return nil
+			}
+			items[rel] = models.LocalItem{
+				RelPath:  rel,
+				ItemType: models.ItemTypeFolder,
+				AbsPath:  p,
+				Size:     0,
+				Mtime:    float64(st.ModTime().UnixNano()) / 1e9,
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if !pathFilter.ShouldSync(rel, false) {
+			return nil
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			return nil
+		}
+		items[rel] = models.LocalItem{
+			RelPath:  rel,
+			ItemType: models.ItemTypeFile,
+			AbsPath:  p,
+			Size:     st.Size(),
+			Mtime:    float64(st.ModTime().UnixNano()) / 1e9,
+		}
+		return nil
+	})
+	return items, err
+}
+
+func splitStemExt(name string) (stem, ext string) {
+	ext = filepath.Ext(name)
+	if ext == name || ext == "" {
+		return name, ""
+	}
+	return strings.TrimSuffix(name, ext), ext
+}
+
+// encodeTrashPath percent-encodes a filesystem path while preserving '/'.
+func encodeTrashPath(absPath string) string {
+	parts := strings.Split(absPath, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func movePath(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	// Cross-device fallback: copy then remove.
+	info, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		if err := copyDir(src, dst); err != nil {
+			return err
+		}
+		return os.RemoveAll(src)
+	}
+	if err := copyFile(src, dst, info.Mode()); err != nil {
+		return err
+	}
+	return os.Remove(src)
+}
+
+func copyFile(src, dst string, mode fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, info.Mode())
+		}
+		return copyFile(p, target, info.Mode())
+	})
+}
+
+// MoveToLocalTrash moves a local file or directory to FreeDesktop Trash (or local fallback trash).
+func MoveToLocalTrash(path, localDir string) (string, error) {
+	xdgData := os.Getenv("XDG_DATA_HOME")
+	if xdgData == "" {
+		home, _ := os.UserHomeDir()
+		xdgData = filepath.Join(home, ".local", "share")
+	}
+	trashFiles := filepath.Join(xdgData, "Trash", "files")
+	trashInfo := filepath.Join(xdgData, "Trash", "info")
+
+	if err := os.MkdirAll(trashFiles, 0o755); err == nil {
+		if err2 := os.MkdirAll(trashInfo, 0o755); err2 == nil {
+			info, statErr := os.Stat(path)
+			isFile := statErr == nil && !info.IsDir()
+			baseName := filepath.Base(path)
+			candidate := baseName
+			counter := 1
+			for {
+				_, e1 := os.Lstat(filepath.Join(trashFiles, candidate))
+				_, e2 := os.Lstat(filepath.Join(trashInfo, candidate+".trashinfo"))
+				if errors.Is(e1, os.ErrNotExist) && errors.Is(e2, os.ErrNotExist) {
+					break
+				}
+				if isFile {
+					stem, ext := splitStemExt(baseName)
+					candidate = fmt.Sprintf("%s.%d%s", stem, counter, ext)
+				} else {
+					candidate = fmt.Sprintf("%s.%d", baseName, counter)
+				}
+				counter++
+			}
+			dest := filepath.Join(trashFiles, candidate)
+			infoPath := filepath.Join(trashInfo, candidate+".trashinfo")
+			absPath, _ := filepath.Abs(path)
+			deletionDate := time.Now().Format("2006-01-02T15:04:05")
+			infoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodeTrashPath(absPath), deletionDate)
+			if err3 := os.WriteFile(infoPath, []byte(infoContent), 0o600); err3 == nil {
+				if err4 := movePath(path, dest); err4 == nil {
+					return dest, nil
+				}
+				_ = os.Remove(infoPath)
+			}
+		}
+	}
+
+	slog.Warn("FreeDesktop trash failed; falling back to .icloud-sync-trash", "path", path)
+	fallbackDir := filepath.Join(localDir, ".icloud-sync-trash", time.Now().UTC().Format("20060102-150405"))
+	if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
+		return "", err
+	}
+	dest := filepath.Join(fallbackDir, filepath.Base(path))
+	if err := movePath(path, dest); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+// MakeConflictPath generates a unique non-colliding conflict copy path beside localPath.
+func MakeConflictPath(localPath string) string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "linux"
+	} else {
+		host = strings.SplitN(host, ".", 2)[0]
+	}
+	stamp := time.Now().UTC().Format("20060102-150405")
+	parent := filepath.Dir(localPath)
+	baseName := filepath.Base(localPath)
+
+	info, statErr := os.Stat(localPath)
+	if statErr == nil && info.IsDir() {
+		base := fmt.Sprintf("%s.conflict-%s-%s", baseName, host, stamp)
+		candidate := filepath.Join(parent, base)
+		for idx := 1; ; idx++ {
+			if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+				return candidate
+			}
+			candidate = filepath.Join(parent, fmt.Sprintf("%s-%d", base, idx))
+		}
+	}
+
+	stem, ext := splitStemExt(baseName)
+	base := fmt.Sprintf("%s.conflict-%s-%s", stem, host, stamp)
+	candidate := filepath.Join(parent, base+ext)
+	for idx := 1; ; idx++ {
+		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+			return candidate
+		}
+		candidate = filepath.Join(parent, fmt.Sprintf("%s-%d%s", base, idx, ext))
+	}
+}
+
+// SyncLock holds an exclusive flock on sync.lock.
+type SyncLock struct {
+	f *os.File
+}
+
+// AcquireSyncLock acquires an exclusive process lock so daemon and CLI syncs never overlap.
+func AcquireSyncLock(lockPath string, blocking bool) (*SyncLock, error) {
+	if lockPath == "" {
+		lockPath = config.GetLockPath()
+	}
+	if _, err := config.EnsurePrivateDir(filepath.Dir(lockPath)); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	flags := syscall.LOCK_EX
+	if !blocking {
+		flags |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), flags); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, models.ErrSyncLocked
+		}
+		return nil, err
+	}
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, 0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	_ = f.Sync()
+	return &SyncLock{f: f}, nil
+}
+
+// Release unlocks and closes the lock file.
+func (l *SyncLock) Release() {
+	if l == nil || l.f == nil {
+		return
+	}
+	_ = syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
+	_ = l.f.Close()
+	l.f = nil
+}
+
+// SyncOptions configures a SyncEngine.RunSync pass.
+type SyncOptions struct {
+	DryRun   bool
+	FullScan bool
+	Progress *SyncProgress
+}
+
+// Engine executes two-way sync cycles between a local directory and a RemoteDriveBackend.
+type Engine struct {
+	Config config.SyncConfig
+	State  *state.Store
+	Remote RemoteDriveBackend
+}
+
+// New creates a new SyncEngine.
+func New(cfg config.SyncConfig, store *state.Store, remote RemoteDriveBackend) *Engine {
+	return &Engine{
+		Config: cfg,
+		State:  store,
+		Remote: remote,
+	}
+}
+
+func nowUnixFloat() float64 {
+	return float64(time.Now().UnixNano()) / 1e9
+}
+
+func isParallelKind(k models.ActionKind) bool {
+	switch k {
+	case models.ActionDownload, models.ActionUpload, models.ActionConflictKeepBoth, models.ActionRecordOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// RunSync performs one complete 3-way sync pass.
+func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncResult, error) {
+	startedAt := nowUnixFloat()
+	localDir := e.Config.LocalDir
+	if !opts.DryRun {
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+
+	pathFilter := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
+
+	baseline, err := e.State.GetAll()
+	if err != nil {
+		return nil, err
+	}
+	var folderCache map[string]state.FolderFingerprint
+	if !opts.FullScan {
+		folderCache, err = e.State.GetFolderCache()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		folderCache = map[string]state.FolderFingerprint{}
+	}
+
+	if opts.Progress != nil && opts.Progress.OnPhase != nil {
+		opts.Progress.OnPhase("scan_local")
+	}
+	localItems, err := ScanLocalTree(localDir, pathFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	if streaming, ok := e.Remote.(StreamingDriveBackend); ok {
+		return e.runStreamingSync(ctx, streaming, startedAt, localDir, pathFilter, baseline, localItems, folderCache, opts)
+	}
+
+	if opts.Progress != nil && opts.Progress.OnPhase != nil {
+		opts.Progress.OnPhase("scan_remote")
+	}
+	listOpts := ListTreeOptions{}
+	if opts.Progress != nil {
+		listOpts.OnProgress = opts.Progress.OnScanRemote
+		listOpts.OnStatus = opts.Progress.OnStatus
+	}
+	if len(folderCache) > 0 {
+		listOpts.FolderCache = folderCache
+		listOpts.CachedBaseline = baseline
+	}
+	remoteItems, err := e.Remote.ListTree(ctx, pathFilter, listOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	if opts.Progress != nil && opts.Progress.OnPhase != nil {
+		opts.Progress.OnPhase("plan")
+	}
+	actions := planner.PlanSync(baseline, localItems, remoteItems, planner.Options{
+		ConflictPolicy: e.Config.ConflictPolicy,
+		DeletePolicy:   e.Config.DeletePolicy,
+		HashFn:         func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) },
+	})
+	if opts.Progress != nil && opts.Progress.OnPlanReady != nil {
+		opts.Progress.OnPlanReady(len(localItems), len(remoteItems), actions)
+	}
+
+	result := &models.SyncResult{
+		DryRun:         opts.DryRun,
+		ActionsPlanned: actions,
+	}
+	if opts.DryRun {
+		return result, nil
+	}
+
+	e.executePlan(ctx, actions, localDir, result, opts.Progress)
+	e.updateFolderCache(remoteItems, result, opts.FullScan || len(folderCache) == 0)
+	e.recordRunSummary(startedAt, result)
+	return result, nil
+}
+
+type syncUnit struct {
+	relPath    string
+	estFiles   int
+	estBytes   int64
+	remoteRoot *models.RemoteItem
+}
+
+func (e *Engine) runStreamingSync(
+	ctx context.Context,
+	streaming StreamingDriveBackend,
+	startedAt float64,
+	localDir string,
+	pathFilter *ignore.PathFilter,
+	baseline map[string]state.SyncRecord,
+	localItems map[string]models.LocalItem,
+	folderCache map[string]state.FolderFingerprint,
+	opts SyncOptions,
+) (*models.SyncResult, error) {
+	if opts.Progress != nil && opts.Progress.OnPhase != nil {
+		opts.Progress.OnPhase("scan_remote")
+	}
+
+	rootRemote, err := streaming.ListRootEntries(ctx, pathFilter)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &models.SyncResult{DryRun: opts.DryRun}
+	allRemoteFolders := make(map[string]struct{})
+	expandedParents := make(map[string]models.RemoteItem)
+
+	hashFn := func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) }
+
+	// 1. Sync root-level files immediately.
+	rootFilesBase := make(map[string]state.SyncRecord)
+	for k, v := range baseline {
+		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
+			rootFilesBase[k] = v
+		}
+	}
+	rootFilesLocal := make(map[string]models.LocalItem)
+	for k, v := range localItems {
+		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
+			rootFilesLocal[k] = v
+		}
+	}
+	rootFilesRemote := make(map[string]models.RemoteItem)
+	for k, v := range rootRemote {
+		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
+			rootFilesRemote[k] = v
+		}
+	}
+	if len(rootFilesBase) > 0 || len(rootFilesLocal) > 0 || len(rootFilesRemote) > 0 {
+		rootActions := planner.PlanSync(rootFilesBase, rootFilesLocal, rootFilesRemote, planner.Options{
+			ConflictPolicy: e.Config.ConflictPolicy,
+			DeletePolicy:   e.Config.DeletePolicy,
+			HashFn:         hashFn,
+		})
+		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
+		if !opts.DryRun && len(rootActions) > 0 {
+			e.executePlan(ctx, rootActions, localDir, result, opts.Progress)
+		}
+	}
+
+	// 2. Collect top-level folders, expanding huge folders (>= 500 files) by 1 level.
+	topFolderSet := make(map[string]struct{})
+	for k, rec := range baseline {
+		if !strings.Contains(k, "/") && rec.ItemType == models.ItemTypeFolder {
+			topFolderSet[k] = struct{}{}
+		}
+	}
+	for k, loc := range localItems {
+		if !strings.Contains(k, "/") && loc.ItemType == models.ItemTypeFolder {
+			topFolderSet[k] = struct{}{}
+		}
+	}
+	for k, rem := range rootRemote {
+		if !strings.Contains(k, "/") && rem.ItemType == models.ItemTypeFolder {
+			topFolderSet[k] = struct{}{}
+			allRemoteFolders[k] = struct{}{}
+		}
+	}
+
+	topFolders := make([]string, 0, len(topFolderSet))
+	for k := range topFolderSet {
+		topFolders = append(topFolders, k)
+	}
+	sort.Strings(topFolders)
+
+	var units []syncUnit
+	for _, folderName := range topFolders {
+		remVal, hasRem := rootRemote[folderName]
+		var rem *models.RemoteItem
+		if hasRem {
+			v := remVal
+			rem = &v
+		}
+		estFiles := 0
+		if rem != nil && rem.FileCount != nil {
+			estFiles = *rem.FileCount
+		}
+		cachedFP, hasCached := folderCache[folderName]
+		isUnchangedCached := rem != nil && hasCached && FolderFingerprintMatches(*rem, cachedFP)
+
+		if rem != nil && estFiles >= ExpandSubtreeThreshold && !isUnchangedCached {
+			expandedParents[folderName] = *rem
+
+			parentBase := map[string]state.SyncRecord{}
+			if b, ok := baseline[folderName]; ok {
+				parentBase[folderName] = b
+			}
+			parentLocal := map[string]models.LocalItem{}
+			if l, ok := localItems[folderName]; ok {
+				parentLocal[folderName] = l
+			}
+			parentActions := planner.PlanSync(parentBase, parentLocal, map[string]models.RemoteItem{folderName: *rem}, planner.Options{
+				ConflictPolicy: e.Config.ConflictPolicy,
+				DeletePolicy:   e.Config.DeletePolicy,
+			})
+			result.ActionsPlanned = append(result.ActionsPlanned, parentActions...)
+			if !opts.DryRun && len(parentActions) > 0 {
+				e.executePlan(ctx, parentActions, localDir, result, opts.Progress)
+			}
+
+			directChildren, err := streaming.ListDirectChildren(ctx, folderName, pathFilter)
+			if err != nil {
+				return nil, err
+			}
+
+			prefix := folderName + "/"
+			dirFilesBase := map[string]state.SyncRecord{}
+			for k, v := range baseline {
+				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && v.ItemType == models.ItemTypeFile {
+					dirFilesBase[k] = v
+				}
+			}
+			dirFilesLocal := map[string]models.LocalItem{}
+			for k, v := range localItems {
+				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && v.ItemType == models.ItemTypeFile {
+					dirFilesLocal[k] = v
+				}
+			}
+			dirFilesRemote := map[string]models.RemoteItem{}
+			for k, v := range directChildren {
+				if v.ItemType == models.ItemTypeFile {
+					dirFilesRemote[k] = v
+				}
+			}
+			if len(dirFilesBase) > 0 || len(dirFilesLocal) > 0 || len(dirFilesRemote) > 0 {
+				dfActions := planner.PlanSync(dirFilesBase, dirFilesLocal, dirFilesRemote, planner.Options{
+					ConflictPolicy: e.Config.ConflictPolicy,
+					DeletePolicy:   e.Config.DeletePolicy,
+					HashFn:         hashFn,
+				})
+				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
+				if !opts.DryRun && len(dfActions) > 0 {
+					e.executePlan(ctx, dfActions, localDir, result, opts.Progress)
+				}
+			}
+
+			childFolderSet := make(map[string]struct{})
+			for k, v := range directChildren {
+				if v.ItemType == models.ItemTypeFolder {
+					childFolderSet[k] = struct{}{}
+				}
+			}
+			for k, rec := range baseline {
+				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && rec.ItemType == models.ItemTypeFolder {
+					childFolderSet[k] = struct{}{}
+				}
+			}
+			for k, loc := range localItems {
+				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && loc.ItemType == models.ItemTypeFolder {
+					childFolderSet[k] = struct{}{}
+				}
+			}
+			childFolders := make([]string, 0, len(childFolderSet))
+			for k := range childFolderSet {
+				childFolders = append(childFolders, k)
+			}
+			sort.Strings(childFolders)
+
+			for _, childRel := range childFolders {
+				var crem *models.RemoteItem
+				if cv, ok := directChildren[childRel]; ok {
+					v := cv
+					crem = &v
+					allRemoteFolders[childRel] = struct{}{}
+				}
+				cFiles := 0
+				var cBytes int64
+				if crem != nil {
+					if crem.FileCount != nil {
+						cFiles = *crem.FileCount
+					}
+					if crem.AssetQuota != nil {
+						cBytes = *crem.AssetQuota
+					}
+				}
+				units = append(units, syncUnit{
+					relPath:    childRel,
+					estFiles:   cFiles,
+					estBytes:   cBytes,
+					remoteRoot: crem,
+				})
+			}
+		} else {
+			var estBytes int64
+			if rem != nil && rem.AssetQuota != nil {
+				estBytes = *rem.AssetQuota
+			}
+			units = append(units, syncUnit{
+				relPath:    folderName,
+				estFiles:   estFiles,
+				estBytes:   estBytes,
+				remoteRoot: rem,
+			})
+		}
+	}
+
+	// Sort smallest-first so small folders sync & checkpoint within seconds.
+	sort.Slice(units, func(i, j int) bool {
+		if units[i].estFiles != units[j].estFiles {
+			return units[i].estFiles < units[j].estFiles
+		}
+		if units[i].estBytes != units[j].estBytes {
+			return units[i].estBytes < units[j].estBytes
+		}
+		return strings.ToLower(units[i].relPath) < strings.ToLower(units[j].relPath)
+	})
+
+	totalUnits := len(units)
+	for i, unit := range units {
+		unitIdx := i + 1
+		if opts.Progress != nil && opts.Progress.OnSubtreeStart != nil {
+			var estPtr *int
+			if unit.remoteRoot != nil && unit.remoteRoot.FileCount != nil {
+				v := unit.estFiles
+				estPtr = &v
+			}
+			opts.Progress.OnSubtreeStart(unitIdx, totalUnits, unit.relPath, estPtr)
+		}
+
+		prefix := unit.relPath + "/"
+		subBase := make(map[string]state.SyncRecord)
+		for k, v := range baseline {
+			if k == unit.relPath || strings.HasPrefix(k, prefix) {
+				subBase[k] = v
+			}
+		}
+		subLocal := make(map[string]models.LocalItem)
+		for k, v := range localItems {
+			if k == unit.relPath || strings.HasPrefix(k, prefix) {
+				subLocal[k] = v
+			}
+		}
+
+		var subRemote map[string]models.RemoteItem
+		if unit.remoteRoot != nil {
+			subOpts := ListTreeOptions{}
+			if opts.Progress != nil {
+				subOpts.OnProgress = opts.Progress.OnScanRemote
+				subOpts.OnStatus = opts.Progress.OnStatus
+			}
+			if len(folderCache) > 0 {
+				subOpts.FolderCache = folderCache
+				subOpts.CachedBaseline = subBase
+			}
+			subRemote, err = streaming.ListSubtree(ctx, unit.relPath, pathFilter, subOpts)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			subRemote = map[string]models.RemoteItem{}
+		}
+
+		for k, item := range subRemote {
+			if item.ItemType == models.ItemTypeFolder {
+				allRemoteFolders[k] = struct{}{}
+			}
+		}
+
+		subActions := planner.PlanSync(subBase, subLocal, subRemote, planner.Options{
+			ConflictPolicy: e.Config.ConflictPolicy,
+			DeletePolicy:   e.Config.DeletePolicy,
+			HashFn:         hashFn,
+		})
+		result.ActionsPlanned = append(result.ActionsPlanned, subActions...)
+
+		unitResult := &models.SyncResult{
+			DryRun:         opts.DryRun,
+			ActionsPlanned: subActions,
+		}
+		if !opts.DryRun {
+			if len(subActions) > 0 {
+				e.executePlan(ctx, subActions, localDir, unitResult, opts.Progress)
+				result.Merge(unitResult)
+			}
+			e.checkpointSubtreeCache(subRemote, unitResult)
+		}
+
+		if opts.Progress != nil && opts.Progress.OnSubtreeDone != nil {
+			opts.Progress.OnSubtreeDone(unitIdx, totalUnits, unit.relPath, unitResult)
+		}
+	}
+
+	if opts.DryRun {
+		return result, nil
+	}
+
+	if len(expandedParents) > 0 {
+		e.checkpointSubtreeCache(expandedParents, result)
+	}
+	_ = e.State.PruneFolderCache(allRemoteFolders)
+
+	if (opts.FullScan || len(folderCache) == 0) && len(result.Errors) == 0 {
+		_, _ = e.State.RecordFullScanTime()
+	}
+
+	e.recordRunSummary(startedAt, result)
+	return result, nil
+}
+
+type transferOutcome struct {
+	record     *state.SyncRecord
+	uploaded   string
+	downloaded string
+	conflict   *models.ConflictRecord
+	skipped    *models.ItemNote
+}
+
+func (e *Engine) executePlan(
+	ctx context.Context,
+	actions []models.SyncAction,
+	localDir string,
+	result *models.SyncResult,
+	progress *SyncProgress,
+) {
+	maxBytes := e.Config.MaxFileSizeBytes()
+	total := len(actions)
+	completed := 0
+
+	var phaseMkdirs, phaseTransfers, phaseDeletes []models.SyncAction
+	for _, a := range actions {
+		switch {
+		case a.Kind == models.ActionMkdirLocal || a.Kind == models.ActionMkdirRemote:
+			phaseMkdirs = append(phaseMkdirs, a)
+		case isParallelKind(a.Kind):
+			phaseTransfers = append(phaseTransfers, a)
+		default:
+			phaseDeletes = append(phaseDeletes, a)
+		}
+	}
+
+	// Phase 1: Create parent directories sequentially shallowest-first.
+	for _, action := range phaseMkdirs {
+		completed++
+		if progress != nil && progress.OnActionStart != nil {
+			progress.OnActionStart(completed, total, action)
+		}
+		err := e.executeAction(ctx, action, localDir, maxBytes, result)
+		if err != nil {
+			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
+			result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
+		}
+		if progress != nil && progress.OnActionDone != nil {
+			progress.OnActionDone(completed, total, action, err)
+		}
+	}
+
+	// Phase 2: Run file transfers in parallel (SQLite commits stay on caller goroutine).
+	workers := e.Config.TransferWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	if workers == 1 || len(phaseTransfers) <= 1 {
+		for _, action := range phaseTransfers {
+			completed++
+			if progress != nil && progress.OnActionStart != nil {
+				progress.OnActionStart(completed, total, action)
+			}
+			outcome, err := e.runTransferIO(ctx, action, localDir, maxBytes)
+			if err != nil {
+				slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
+				result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
+			} else {
+				e.commitTransferOutcome(outcome, result)
+			}
+			if progress != nil && progress.OnActionDone != nil {
+				progress.OnActionDone(completed, total, action, err)
+			}
+		}
+	} else {
+		type jobResult struct {
+			action  models.SyncAction
+			outcome transferOutcome
+			err     error
+		}
+		jobs := make(chan models.SyncAction)
+		results := make(chan jobResult, workers*2)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for act := range jobs {
+					out, err := e.runTransferIO(ctx, act, localDir, maxBytes)
+					results <- jobResult{action: act, outcome: out, err: err}
+				}
+			}()
+		}
+
+		go func() {
+			started := completed
+			for _, act := range phaseTransfers {
+				started++
+				if progress != nil && progress.OnActionStart != nil {
+					progress.OnActionStart(started, total, act)
+				}
+				jobs <- act
+			}
+			close(jobs)
+			wg.Wait()
+			close(results)
+		}()
+
+		for jr := range results {
+			completed++
+			if jr.err != nil {
+				slog.Error("sync action failed", "action", jr.action.Kind, "path", jr.action.RelPath, "err", jr.err)
+				result.Errors = append(result.Errors, models.ItemNote{RelPath: jr.action.RelPath, Message: jr.err.Error()})
+			} else {
+				e.commitTransferOutcome(jr.outcome, result)
+			}
+			if progress != nil && progress.OnActionDone != nil {
+				progress.OnActionDone(completed, total, jr.action, jr.err)
+			}
+		}
+	}
+
+	// Phase 3: Execute deletions sequentially deepest-first.
+	for _, action := range phaseDeletes {
+		completed++
+		if progress != nil && progress.OnActionStart != nil {
+			progress.OnActionStart(completed, total, action)
+		}
+		err := e.executeAction(ctx, action, localDir, maxBytes, result)
+		if err != nil {
+			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
+			result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
+		}
+		if progress != nil && progress.OnActionDone != nil {
+			progress.OnActionDone(completed, total, action, err)
+		}
+	}
+}
+
+func (e *Engine) runTransferIO(
+	ctx context.Context,
+	action models.SyncAction,
+	localDir string,
+	maxBytes *int64,
+) (transferOutcome, error) {
+	relPath := action.RelPath
+	localPath := filepath.Join(localDir, filepath.FromSlash(relPath))
+
+	switch action.Kind {
+	case models.ActionDownload:
+		if action.RemoteItem == nil {
+			return transferOutcome{}, fmt.Errorf("missing remote item for download %s", relPath)
+		}
+		if maxBytes != nil && action.RemoteItem.Size > *maxBytes {
+			return transferOutcome{
+				skipped: &models.ItemNote{
+					RelPath: relPath,
+					Message: fmt.Sprintf("remote size %d exceeds max_file_size_mb", action.RemoteItem.Size),
+				},
+			}, nil
+		}
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+			return transferOutcome{}, err
+		}
+		if err := e.Remote.DownloadFile(ctx, *action.RemoteItem, localPath); err != nil {
+			return transferOutcome{}, err
+		}
+		if action.RemoteItem.Mtime > 0 {
+			mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
+			_ = os.Chtimes(localPath, mt, mt)
+		}
+		st, err := os.Stat(localPath)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		sha, err := ComputeSHA256(localPath)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, st, &sha)
+		return transferOutcome{record: &rec, downloaded: relPath}, nil
+
+	case models.ActionUpload:
+		if action.LocalItem == nil {
+			return transferOutcome{}, fmt.Errorf("missing local item for upload %s", relPath)
+		}
+		if maxBytes != nil && action.LocalItem.Size > *maxBytes {
+			return transferOutcome{
+				skipped: &models.ItemNote{
+					RelPath: relPath,
+					Message: fmt.Sprintf("local size %d exceeds max_file_size_mb", action.LocalItem.Size),
+				},
+			}, nil
+		}
+		rem, err := e.Remote.UploadFile(ctx, relPath, localPath, action.RemoteItem)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		st, err := os.Stat(localPath)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		sha, err := ComputeSHA256(localPath)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		rec := buildRecord(relPath, models.ItemTypeFile, rem, st, &sha)
+		return transferOutcome{record: &rec, uploaded: relPath}, nil
+
+	case models.ActionConflictKeepBoth:
+		if action.RemoteItem == nil {
+			return transferOutcome{}, fmt.Errorf("missing remote item for conflict %s", relPath)
+		}
+		conflictRel := ""
+		if _, err := os.Lstat(localPath); err == nil {
+			conflictPath := MakeConflictPath(localPath)
+			if err := movePath(localPath, conflictPath); err != nil {
+				return transferOutcome{}, err
+			}
+			if r, err := filepath.Rel(localDir, conflictPath); err == nil {
+				conflictRel = filepath.ToSlash(r)
+			}
+		}
+
+		var rec state.SyncRecord
+		if action.RemoteItem.ItemType == models.ItemTypeFolder {
+			if err := os.MkdirAll(localPath, 0o755); err != nil {
+				return transferOutcome{}, err
+			}
+			st, err := os.Stat(localPath)
+			if err != nil {
+				return transferOutcome{}, err
+			}
+			rec = buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)
+		} else {
+			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+				return transferOutcome{}, err
+			}
+			if err := e.Remote.DownloadFile(ctx, *action.RemoteItem, localPath); err != nil {
+				return transferOutcome{}, err
+			}
+			if action.RemoteItem.Mtime > 0 {
+				mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
+				_ = os.Chtimes(localPath, mt, mt)
+			}
+			st, err := os.Stat(localPath)
+			if err != nil {
+				return transferOutcome{}, err
+			}
+			sha, err := ComputeSHA256(localPath)
+			if err != nil {
+				return transferOutcome{}, err
+			}
+			rec = buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, st, &sha)
+		}
+		return transferOutcome{
+			record:   &rec,
+			conflict: &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel},
+		}, nil
+
+	case models.ActionRecordOnly:
+		if action.RemoteItem == nil {
+			return transferOutcome{}, fmt.Errorf("missing remote item for record_only %s", relPath)
+		}
+		var st os.FileInfo
+		if fi, err := os.Stat(localPath); err == nil {
+			st = fi
+		}
+		var shaPtr *string
+		if action.ItemType == models.ItemTypeFile && st != nil && !st.IsDir() {
+			if sha, err := ComputeSHA256(localPath); err == nil {
+				shaPtr = &sha
+			}
+		}
+		rec := buildRecord(relPath, action.ItemType, *action.RemoteItem, st, shaPtr)
+		return transferOutcome{record: &rec}, nil
+
+	default:
+		return transferOutcome{}, fmt.Errorf("unsupported transfer action: %s", action.Kind)
+	}
+}
+
+func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.SyncResult) {
+	if outcome.record != nil {
+		if err := e.State.Upsert(*outcome.record); err != nil {
+			slog.Error("failed to persist baseline record", "path", outcome.record.RelPath, "err", err)
+		}
+	}
+	if outcome.uploaded != "" {
+		result.Uploaded = append(result.Uploaded, outcome.uploaded)
+	}
+	if outcome.downloaded != "" {
+		result.Downloaded = append(result.Downloaded, outcome.downloaded)
+	}
+	if outcome.conflict != nil {
+		result.Conflicts = append(result.Conflicts, *outcome.conflict)
+	}
+	if outcome.skipped != nil {
+		result.Skipped = append(result.Skipped, *outcome.skipped)
+	}
+}
+
+func (e *Engine) executeAction(
+	ctx context.Context,
+	action models.SyncAction,
+	localDir string,
+	maxBytes *int64,
+	result *models.SyncResult,
+) error {
+	relPath := action.RelPath
+	localPath := filepath.Join(localDir, filepath.FromSlash(relPath))
+
+	switch action.Kind {
+	case models.ActionMkdirLocal:
+		if action.RemoteItem == nil {
+			return fmt.Errorf("missing remote item for mkdir_local %s", relPath)
+		}
+		if err := os.MkdirAll(localPath, 0o755); err != nil {
+			return err
+		}
+		st, err := os.Stat(localPath)
+		if err != nil {
+			return err
+		}
+		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)); err != nil {
+			return err
+		}
+		result.MkdirLocal = append(result.MkdirLocal, relPath)
+		return nil
+
+	case models.ActionMkdirRemote:
+		rem, err := e.Remote.Mkdir(ctx, relPath)
+		if err != nil {
+			return err
+		}
+		var st os.FileInfo
+		if fi, err := os.Stat(localPath); err == nil {
+			st = fi
+		}
+		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, rem, st, nil)); err != nil {
+			return err
+		}
+		result.MkdirRemote = append(result.MkdirRemote, relPath)
+		return nil
+
+	case models.ActionDeleteLocal:
+		if info, err := os.Stat(localPath); err == nil {
+			if info.IsDir() {
+				entries, err := os.ReadDir(localPath)
+				if err != nil {
+					return err
+				}
+				if len(entries) > 0 {
+					result.Skipped = append(result.Skipped, models.ItemNote{
+						RelPath: relPath,
+						Message: "local directory not empty; skipping delete",
+					})
+					return nil
+				}
+				if e.Config.DeletePolicy == config.DeleteTrash {
+					if _, err := MoveToLocalTrash(localPath, localDir); err != nil {
+						return err
+					}
+				} else if err := os.Remove(localPath); err != nil {
+					return err
+				}
+			} else {
+				if e.Config.DeletePolicy == config.DeleteTrash {
+					if _, err := MoveToLocalTrash(localPath, localDir); err != nil {
+						return err
+					}
+				} else if err := os.Remove(localPath); err != nil {
+					return err
+				}
+			}
+		}
+		if err := e.State.Delete(relPath); err != nil {
+			return err
+		}
+		result.DeletedLocal = append(result.DeletedLocal, relPath)
+		return nil
+
+	case models.ActionDeleteRemote:
+		if action.RemoteItem == nil {
+			return fmt.Errorf("missing remote item for delete_remote %s", relPath)
+		}
+		useTrash := e.Config.DeletePolicy == config.DeleteTrash
+		if err := e.Remote.Delete(ctx, *action.RemoteItem, useTrash); err != nil {
+			return err
+		}
+		if err := e.State.Delete(relPath); err != nil {
+			return err
+		}
+		result.DeletedRemote = append(result.DeletedRemote, relPath)
+		return nil
+
+	case models.ActionForgetBaseline:
+		return e.State.Delete(relPath)
+
+	default:
+		out, err := e.runTransferIO(ctx, action, localDir, maxBytes)
+		if err != nil {
+			return err
+		}
+		e.commitTransferOutcome(out, result)
+		return nil
+	}
+}
+
+func buildRecord(
+	relPath string,
+	itemType models.ItemType,
+	remote models.RemoteItem,
+	localStat os.FileInfo,
+	sha256Digest *string,
+) state.SyncRecord {
+	remID := remote.RemoteID
+	remWsid := remote.DrivewsID
+	remMtime := remote.Mtime
+	remSize := remote.Size
+	var localMtime *float64
+	var localSize int64
+	if localStat != nil {
+		mt := float64(localStat.ModTime().UnixNano()) / 1e9
+		localMtime = &mt
+		if itemType == models.ItemTypeFile {
+			localSize = localStat.Size()
+		}
+	}
+	return state.SyncRecord{
+		RelPath:         relPath,
+		ItemType:        itemType,
+		RemoteID:        &remID,
+		RemoteDrivewsID: &remWsid,
+		RemoteETag:      remote.ETag,
+		RemoteMtime:     &remMtime,
+		RemoteSize:      &remSize,
+		LocalMtime:      localMtime,
+		LocalSize:       &localSize,
+		LocalSHA256:     sha256Digest,
+		LastSyncedAt:    nowUnixFloat(),
+	}
+}
+
+func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult) {
+	now := nowUnixFloat()
+	var fps []state.FolderFingerprint
+	for relPath, item := range remoteItems {
+		if item.ItemType != models.ItemTypeFolder {
+			continue
+		}
+		if item.ETag != nil && item.DirectChildrenCount != nil && item.FileCount != nil && item.AssetQuota != nil {
+			fps = append(fps, state.FolderFingerprint{
+				RelPath:             relPath,
+				DrivewsID:           item.DrivewsID,
+				ETag:                item.ETag,
+				DirectChildrenCount: item.DirectChildrenCount,
+				FileCount:           item.FileCount,
+				AssetQuota:          item.AssetQuota,
+				CachedAt:            now,
+			})
+		}
+	}
+	if len(fps) > 0 {
+		_ = e.State.SaveFolderCache(fps)
+	}
+
+	dirty := make(map[string]struct{})
+	for _, p := range result.Uploaded {
+		dirty[p] = struct{}{}
+	}
+	for _, p := range result.MkdirRemote {
+		dirty[p] = struct{}{}
+	}
+	for _, p := range result.DeletedRemote {
+		dirty[p] = struct{}{}
+	}
+	for _, n := range result.Errors {
+		dirty[n.RelPath] = struct{}{}
+	}
+	for _, n := range result.Skipped {
+		dirty[n.RelPath] = struct{}{}
+	}
+	if len(dirty) > 0 {
+		_ = e.State.InvalidateFolderCache(dirty)
+	}
+}
+
+func (e *Engine) updateFolderCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult, fullScan bool) {
+	validFolders := make(map[string]struct{})
+	for relPath, item := range remoteItems {
+		if item.ItemType == models.ItemTypeFolder {
+			validFolders[relPath] = struct{}{}
+		}
+	}
+	e.checkpointSubtreeCache(remoteItems, result)
+	_ = e.State.PruneFolderCache(validFolders)
+	if fullScan && len(result.Errors) == 0 {
+		_, _ = e.State.RecordFullScanTime()
+	}
+}
+
+func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult) {
+	status := "ok"
+	if len(result.Errors) > 0 {
+		status = "error"
+	}
+	var errParts []string
+	limit := len(result.Errors)
+	if limit > 5 {
+		limit = 5
+	}
+	for _, item := range result.Errors[:limit] {
+		errParts = append(errParts, fmt.Sprintf("%s: %s", item.RelPath, item.Message))
+	}
+	_ = e.State.RecordRun(state.SyncRunInfo{
+		StartedAt:     startedAt,
+		FinishedAt:    nowUnixFloat(),
+		Status:        status,
+		Uploaded:      len(result.Uploaded),
+		Downloaded:    len(result.Downloaded),
+		DeletedLocal:  len(result.DeletedLocal),
+		DeletedRemote: len(result.DeletedRemote),
+		Conflicts:     len(result.Conflicts),
+		Errors:        len(result.Errors),
+		Message:       strings.Join(errParts, "; "),
+	})
+}

@@ -1,0 +1,89 @@
+package config_test
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jpo/icloud-sync/internal/config"
+)
+
+func TestConfigRoundTripAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+
+	cfg := config.DefaultConfig()
+	cfg.AppleID = "alice@icloud.com"
+	cfg.PasswordRef = "op://Personal/Apple ID/password"
+	cfg.LocalDir = filepath.Join(dir, "iCloud")
+	cfg.IncludeFolders = []string{"/Documents/", "Notes"}
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	cfg.DeletePolicy = config.DeleteTrash
+
+	saved, err := config.Save(cfg, cfgPath)
+	if err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	if saved != cfgPath {
+		t.Fatalf("unexpected saved path: %s", saved)
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.AppleID != "alice@icloud.com" {
+		t.Errorf("AppleID = %q", loaded.AppleID)
+	}
+	if loaded.PasswordRef != "op://Personal/Apple ID/password" {
+		t.Errorf("PasswordRef = %q", loaded.PasswordRef)
+	}
+	if len(loaded.IncludeFolders) != 2 || loaded.IncludeFolders[0] != "Documents" || loaded.IncludeFolders[1] != "Notes" {
+		t.Errorf("IncludeFolders = %v", loaded.IncludeFolders)
+	}
+}
+
+func TestConfigValidationRejectsBadValues(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*config.SyncConfig)
+		want   string
+	}{
+		{
+			name:   "plaintext password",
+			mutate: func(c *config.SyncConfig) { c.PasswordRef = "secret123" },
+			want:   "op://",
+		},
+		{
+			name:   "poll interval too small",
+			mutate: func(c *config.SyncConfig) { c.PollIntervalSeconds = 10 },
+			want:   "30 seconds",
+		},
+		{
+			name:   "bad conflict policy",
+			mutate: func(c *config.SyncConfig) { c.ConflictPolicy = "overwrite" },
+			want:   "conflict_policy",
+		},
+		{
+			name:   "bad delete policy",
+			mutate: func(c *config.SyncConfig) { c.DeletePolicy = "archive" },
+			want:   "delete_policy",
+		},
+		{
+			name:   "bad scan workers",
+			mutate: func(c *config.SyncConfig) { c.ScanWorkers = 99 },
+			want:   "scan_workers",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
