@@ -259,3 +259,199 @@ func TestDriveAdapterBatchedBFSAndCacheSkip(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSessionIsolationAndLogoutPreventsResurrection(t *testing.T) {
+	sessDir := t.TempDir()
+	p1 := icloud.SessionFilePath(sessDir, "a.b@icloud.com")
+	p2 := icloud.SessionFilePath(sessDir, "ab@icloud.com")
+	if p1 == p2 {
+		t.Fatalf("distinct Apple IDs collided on session file path: %s", p1)
+	}
+
+	// Simulate logout clearing session while a request is in flight.
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inFlight)
+		<-release
+		w.Header().Set("X-Apple-Session-Token", "resurrected-token")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	s, err := icloud.NewSession("a.b@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		resp, err := s.Do(context.Background(), http.MethodGet, srv.URL+"/slow", icloud.RequestOptions{})
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	<-inFlight
+	if err := icloud.ClearSessionCache(sessDir); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if icloud.HasCachedSession(sessDir) {
+		t.Fatal("in-flight HTTP response recreated session file after ClearSessionCache")
+	}
+}
+
+func TestDriveAdapterRejectsIncompleteListingAndPositionalMismatch(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/retrieveItemDetailsInFolders" {
+			var req []map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var out []map[string]any
+			for _, item := range req {
+				id, _ := item["drivewsid"].(string)
+				switch id {
+				case "FOLDER::com.apple.CloudDocs::root":
+					out = append(out, map[string]any{
+						"drivewsid": id,
+						"type":      "FOLDER",
+						"items": []map[string]any{
+							{"drivewsid": "FOLDER::com.apple.CloudDocs::a", "docwsid": "a", "name": "A", "type": "FOLDER", "directChildrenCount": 1},
+							{"drivewsid": "FOLDER::com.apple.CloudDocs::b", "docwsid": "b", "name": "B", "type": "FOLDER", "directChildrenCount": 1},
+						},
+					})
+				case "FOLDER::com.apple.CloudDocs::a":
+					// Return wrong drivewsid (no match for a) / missing items
+					out = append(out, map[string]any{
+						"drivewsid": "FOLDER::com.apple.CloudDocs::other",
+						"type":      "FOLDER",
+					})
+				case "FOLDER::com.apple.CloudDocs::b":
+					out = append(out, map[string]any{
+						"drivewsid": id,
+						"type":      "FOLDER",
+						"items":     []any{},
+					})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	_, err := adapter.ListTree(context.Background(), ignore.New(nil, nil), engine.ListTreeOptions{})
+	if err == nil {
+		t.Fatal("expected error on incomplete/mismatched folder listing, got nil")
+	}
+}
+
+func TestUploadSafetyChecksSourceAndRecoversOnCommitError(t *testing.T) {
+	var trashed, recovered atomic.Int32
+	var commitReturnsError atomic.Bool
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{
+							"drivewsid": "FILE::com.apple.CloudDocs::f1",
+							"docwsid":   "f1",
+							"name":      "doc",
+							"extension": "txt",
+							"type":      "FILE",
+							"etag":      "e1",
+							"size":      5,
+							"zone":      "com.apple.CloudDocs",
+						},
+					},
+				},
+			})
+		case "/moveItemsToTrash":
+			trashed.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"drivewsid": "FILE::com.apple.CloudDocs::f1", "etag": "e1-trashed"}},
+			})
+		case "/putBackItemsFromTrash":
+			recovered.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		case "/ws/com.apple.CloudDocs/upload/web":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"document_id": "new-doc", "url": srv.URL + "/upload-content"},
+			})
+		case "/upload-content":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"singleFile": map[string]any{
+					"fileChecksum":      "sig",
+					"wrappingKey":       "wk",
+					"referenceChecksum": "ref",
+					"size":              5,
+					"receipt":           "rcpt",
+				},
+			})
+		case "/ws/com.apple.CloudDocs/update/documents":
+			if commitReturnsError.Load() {
+				// HTTP 200 with structured API error!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errorCode":    400,
+					"errorMessage": "commit rejected",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "OK"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	// Seed X-APPLE-WEBAUTH-VALIDATE cookie needed by upload
+	cookieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-VALIDATE", Value: "t=tok123:end", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cookieSrv.Close()
+	r, _ := adapter.Client.Session().Do(context.Background(), http.MethodGet, cookieSrv.URL, icloud.RequestOptions{})
+	if r != nil {
+		_ = r.Body.Close()
+	}
+
+	existing := &models.RemoteItem{RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::com.apple.CloudDocs::f1"}
+
+	// 1. Missing local file must NOT trash the existing remote copy.
+	_, err := adapter.UploadFile(context.Background(), "doc.txt", filepath.Join(t.TempDir(), "missing.txt"), existing)
+	if err == nil {
+		t.Fatal("expected error for missing local source")
+	}
+	if trashed.Load() != 0 {
+		t.Fatalf("remote file was trashed before validating local source (trashed=%d)", trashed.Load())
+	}
+
+	// 2. HTTP 200 commit with structured JSON error must fail and recover the trashed remote copy.
+	commitReturnsError.Store(true)
+	localFile := filepath.Join(t.TempDir(), "doc.txt")
+	if err := os.WriteFile(localFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = adapter.UploadFile(context.Background(), "doc.txt", localFile, existing)
+	if err == nil {
+		t.Fatal("expected error when update/documents returns structured API error inside HTTP 200")
+	}
+	if trashed.Load() != 1 || recovered.Load() != 1 {
+		t.Fatalf("expected trash=1 and recover=1, got trash=%d recover=%d", trashed.Load(), recovered.Load())
+	}
+}

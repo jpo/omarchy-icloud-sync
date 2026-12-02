@@ -148,3 +148,59 @@ func TestPlanSyncActionOrdering(t *testing.T) {
 		t.Errorf("deletes not deepest-first: %s then %s", actions[2].RelPath, actions[3].RelPath)
 	}
 }
+
+func TestPlanSyncDoesNotDeleteRemoteParentWithNewRemoteChild(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"Dir":       {RelPath: "Dir", ItemType: models.ItemTypeFolder, RemoteID: strPtr("d1")},
+		"Dir/a.txt": {RelPath: "Dir/a.txt", ItemType: models.ItemTypeFile, RemoteID: strPtr("f1"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(5), RemoteMtime: f64Ptr(10), LocalSize: i64Ptr(5), LocalMtime: f64Ptr(10)},
+	}
+	// Local deleted Dir and Dir/a.txt; remote added Dir/new.bin.
+	local := map[string]models.LocalItem{}
+	remote := map[string]models.RemoteItem{
+		"Dir":         {RelPath: "Dir", ItemType: models.ItemTypeFolder, RemoteID: "d1"},
+		"Dir/a.txt":   {RelPath: "Dir/a.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", ETag: strPtr("e1"), Size: 5, Mtime: 10},
+		"Dir/new.bin": {RelPath: "Dir/new.bin", ItemType: models.ItemTypeFile, RemoteID: "f2", ETag: strPtr("e2"), Size: 999999, Mtime: 20},
+	}
+
+	actions := planner.PlanSync(base, local, remote, planner.Options{DeletePolicy: config.DeleteTrash})
+	for _, a := range actions {
+		if a.RelPath == "Dir" && a.Kind == models.ActionDeleteRemote {
+			t.Fatalf("must not delete remote parent Dir when Dir/new.bin is preserved; actions=%+v", actions)
+		}
+	}
+}
+
+func TestPlanSyncDetectsRapidSameSizeEdit(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"doc.txt": {
+			RelPath: "doc.txt", ItemType: models.ItemTypeFile,
+			RemoteID: strPtr("r1"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(5), RemoteMtime: f64Ptr(1000.0),
+			LocalSize: i64Ptr(5), LocalMtime: f64Ptr(1000.0), LocalSHA256: strPtr("hash-v1"),
+			LastSyncedAt: 1000.0,
+		},
+	}
+	// Case A: Same-size edit 0.5s later (within old 2s tolerance)
+	localA := map[string]models.LocalItem{
+		"doc.txt": {RelPath: "doc.txt", ItemType: models.ItemTypeFile, Size: 5, Mtime: 1000.5},
+	}
+	remote := map[string]models.RemoteItem{
+		"doc.txt": {RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "r1", ETag: strPtr("e1"), Size: 5, Mtime: 1000.0},
+	}
+	actionsA := planner.PlanSync(base, localA, remote, planner.Options{
+		HashFn: func(*models.LocalItem) (string, error) { return "hash-v2", nil },
+	})
+	if len(actionsA) != 1 || actionsA[0].Kind != models.ActionUpload {
+		t.Fatalf("expected upload on 0.5s same-size edit, got %+v", actionsA)
+	}
+
+	// Case B: Racy same-tick edit (identical mtime == LastSyncedAt, different content)
+	localB := map[string]models.LocalItem{
+		"doc.txt": {RelPath: "doc.txt", ItemType: models.ItemTypeFile, Size: 5, Mtime: 1000.0},
+	}
+	actionsB := planner.PlanSync(base, localB, remote, planner.Options{
+		HashFn: func(*models.LocalItem) (string, error) { return "hash-v2", nil },
+	})
+	if len(actionsB) != 1 || actionsB[0].Kind != models.ActionUpload {
+		t.Fatalf("expected upload on racy same-tick edit, got %+v", actionsB)
+	}
+}

@@ -145,11 +145,11 @@ func (f *fakeRemote) UploadFile(_ context.Context, relPath, localPath string, _ 
 	defer f.mu.Unlock()
 	f.nextID++
 	f.files[relPath] = data
-	etag := "up-" + relPath
+	etag := "ef-" + relPath
 	return models.RemoteItem{
 		RelPath:   relPath,
 		ItemType:  models.ItemTypeFile,
-		RemoteID:  "up-" + relPath,
+		RemoteID:  "file-" + relPath,
 		DrivewsID: "FILE::" + relPath,
 		ETag:      &etag,
 		Size:      int64(len(data)),
@@ -289,4 +289,296 @@ func mapKeys(m map[string]state.FolderFingerprint) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func TestBaselineBindingRefusesDifferentLocalDir(t *testing.T) {
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "dirA")
+	dirB := filepath.Join(tmp, "dirB")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("keep.txt", []byte("precious"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfgA := config.DefaultConfig()
+	cfgA.AppleID = "alice@icloud.com"
+	cfgA.LocalDir = dirA
+	if _, err := engine.New(cfgA, st, rem).RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+
+	// Pointing the same state.db at an empty dirB must fail instead of deleting keep.txt on remote!
+	cfgB := cfgA
+	cfgB.LocalDir = dirB
+	if _, err := engine.New(cfgB, st, rem).RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected baseline binding error when switching local_dir")
+	}
+	if _, ok := rem.files["keep.txt"]; !ok {
+		t.Fatal("remote file keep.txt was deleted despite local_dir mismatch")
+	}
+}
+
+func TestScanLocalTreeFollowsSymlinkRootAndFailsOnUnreadableDir(t *testing.T) {
+	tmp := t.TempDir()
+	realRoot := filepath.Join(tmp, "real")
+	linkRoot := filepath.Join(tmp, "link")
+	if err := os.MkdirAll(filepath.Join(realRoot, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realRoot, "sub", "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := engine.ScanLocalTree(linkRoot, ignore.New(nil, nil))
+	if err != nil {
+		t.Fatalf("ScanLocalTree on symlink root failed: %v", err)
+	}
+	if _, ok := items["sub/hello.txt"]; !ok {
+		t.Fatalf("expected sub/hello.txt via symlinked root, got %v", items)
+	}
+
+	if os.Geteuid() != 0 {
+		lockedDir := filepath.Join(realRoot, "secret")
+		if err := os.MkdirAll(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(lockedDir, 0o755)
+		if _, err := engine.ScanLocalTree(realRoot, ignore.New(nil, nil)); err == nil {
+			t.Fatal("expected ScanLocalTree to fail on unreadable directory")
+		}
+	}
+}
+
+func TestStreamingSyncFileReplacedByFolderTriggersConflict(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("item", []byte("remote file content"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	// 1. Initial sync downloads "item"
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Replace local file "item" with a directory containing a file
+	if err := os.Remove(filepath.Join(localDir, "item")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(localDir, "item"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "item", "inside.txt"), []byte("local"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.DeletedRemote) != 0 {
+		t.Fatalf("remote file 'item' should NOT be deleted on file->folder replacement; deleted=%v", res.DeletedRemote)
+	}
+	if len(res.Conflicts) != 1 {
+		t.Fatalf("expected 1 keep-both conflict for type change, got %+v", res.Conflicts)
+	}
+	if _, ok := rem.files["item"]; !ok {
+		t.Fatal("remote file 'item' was lost")
+	}
+}
+
+func TestOversizedRemoteChildProtectsParentFromRemoteDelete(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("Docs", 1, 10)
+	rem.addFile("Docs/old.txt", []byte("old"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.MaxFileSizeMB = 1
+	eng := engine.New(cfg, st, rem)
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete local Docs folder while remote adds an oversized (> 1 MiB) file inside Docs
+	if err := os.RemoveAll(filepath.Join(localDir, "Docs")); err != nil {
+		t.Fatal(err)
+	}
+	rem.addFolder("Docs", 2, 2*1024*1024)
+	rem.addFile("Docs/huge.bin", make([]byte, 2*1024*1024))
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{FullScan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rem.folders["Docs"]; !ok {
+		t.Fatalf("remote folder Docs was deleted despite oversized child Docs/huge.bin; deleted=%v", res.DeletedRemote)
+	}
+}
+
+func TestLocalDeleteSkipsFileEditedAfterScan(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("note.txt", []byte("v1"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote deletes note.txt; simulate concurrent local edit happening right before DELETE_LOCAL runs.
+	delete(rem.files, "note.txt")
+	target := filepath.Join(localDir, "note.txt")
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{
+		Progress: &engine.SyncProgress{
+			OnActionStart: func(_, _ int, act models.SyncAction) {
+				if act.Kind == models.ActionDeleteLocal && act.RelPath == "note.txt" {
+					_ = os.WriteFile(target, []byte("brand new unsaved edit!"), 0o644)
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, readErr := os.ReadFile(target)
+	if readErr != nil || string(data) != "brand new unsaved edit!" {
+		t.Fatalf("post-scan edit was deleted! err=%v data=%q res=%+v", readErr, data, res)
+	}
+}
+
+func TestFallbackTrashDoesNotOverwriteCollisions(t *testing.T) {
+	tmp := t.TempDir()
+	// Force FreeDesktop Trash to fail by setting XDG_DATA_HOME to a regular file
+	blocker := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", blocker)
+
+	localDir := filepath.Join(tmp, "iCloud")
+	_ = os.MkdirAll(filepath.Join(localDir, "a"), 0o755)
+	_ = os.MkdirAll(filepath.Join(localDir, "b"), 0o755)
+	f1 := filepath.Join(localDir, "a", "same.txt")
+	f2 := filepath.Join(localDir, "b", "same.txt")
+	_ = os.WriteFile(f1, []byte("first"), 0o644)
+	_ = os.WriteFile(f2, []byte("second"), 0o644)
+
+	d1, err := engine.MoveToLocalTrash(f1, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := engine.MoveToLocalTrash(f2, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d1 == d2 {
+		t.Fatalf("fallback trash overwrote first file at identical path %s", d1)
+	}
+	b1, _ := os.ReadFile(d1)
+	b2, _ := os.ReadFile(d2)
+	if string(b1) != "first" || string(b2) != "second" {
+		t.Fatalf("trashed contents corrupted: %q / %q", b1, b2)
+	}
+}
+
+type editDuringUploadRemote struct {
+	*fakeRemote
+	editPath string
+	newData  []byte
+}
+
+func (r *editDuringUploadRemote) UploadFile(ctx context.Context, relPath, localPath string, existing *models.RemoteItem) (models.RemoteItem, error) {
+	item, err := r.fakeRemote.UploadFile(ctx, relPath, localPath, existing)
+	if err == nil && localPath == r.editPath {
+		// Simulate user editing the file while the upload was completing!
+		_ = os.WriteFile(localPath, r.newData, 0o644)
+	}
+	return item, err
+}
+
+func TestEditDuringUploadIsNotMarkedSynced(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+	localFile := filepath.Join(localDir, "live.txt")
+	_ = os.WriteFile(localFile, []byte("version1"), 0o644)
+
+	baseRem := newFakeRemote()
+	rem := &editDuringUploadRemote{
+		fakeRemote: baseRem,
+		editPath:   localFile,
+		newData:    []byte("version2-longer"),
+	}
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Remote got version1; next sync MUST detect version2-longer and upload it!
+	rem.editPath = "" // stop mutating on second pass
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Uploaded) != 1 || res2.Uploaded[0] != "live.txt" {
+		t.Fatalf("expected second sync to upload concurrent edit; uploaded=%v", res2.Uploaded)
+	}
+	if string(baseRem.files["live.txt"]) != "version2-longer" {
+		t.Fatalf("remote missing concurrent edit: %q", baseRem.files["live.txt"])
+	}
 }

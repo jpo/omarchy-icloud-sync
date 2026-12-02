@@ -56,3 +56,23 @@ func TestPathFilterLoadsIcloudIgnore(t *testing.T) {
 		t.Error("expected readme.md not to be ignored")
 	}
 }
+
+func TestPathFilterUTF8AndInvalidBracketDoesNotPanic(t *testing.T) {
+	f := ignore.New([]string{"café", "résumé-*.pdf", "[z-a]"}, nil)
+	if !f.IsIgnored("café") {
+		t.Error("expected literal UTF-8 rule 'café' to match 'café'")
+	}
+	if !f.IsIgnored("docs/café") {
+		t.Error("expected basename UTF-8 rule 'café' to match 'docs/café'")
+	}
+	if !f.IsIgnored("résumé-2026.pdf") {
+		t.Error("expected UTF-8 glob 'résumé-*.pdf' to match")
+	}
+	// Malformed bracket range must not panic and should fall back to literal match.
+	if f.IsIgnored("m") {
+		t.Error("malformed range [z-a] should not match 'm'")
+	}
+	if !f.IsIgnored("[z-a]") {
+		t.Error("malformed range [z-a] should fall back to literal match")
+	}
+}

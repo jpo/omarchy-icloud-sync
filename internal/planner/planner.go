@@ -10,7 +10,10 @@ import (
 	"github.com/jpo/icloud-sync/internal/state"
 )
 
-const MtimeToleranceSeconds = 2.0
+const (
+	MtimeToleranceSeconds      = 2.0
+	LocalMtimeToleranceSeconds = 1e-4
+)
 
 // HashFunc computes the SHA-256 hex digest of a local file on demand.
 type HashFunc func(local *models.LocalItem) (string, error)
@@ -32,13 +35,21 @@ func localChanged(local *models.LocalItem, base state.SyncRecord, hashFn HashFun
 	if base.LocalSize == nil || local.Size != *base.LocalSize {
 		return true
 	}
-	if base.LocalMtime == nil || math.Abs(local.Mtime-*base.LocalMtime) > MtimeToleranceSeconds {
+	if base.LocalMtime == nil || math.Abs(local.Mtime-*base.LocalMtime) > LocalMtimeToleranceSeconds {
 		if hashFn != nil && base.LocalSHA256 != nil && *base.LocalSHA256 != "" {
 			if digest, err := hashFn(local); err == nil {
 				return digest != *base.LocalSHA256
 			}
 		}
 		return true
+	}
+	// Racy-mtime guard: if the file's mtime is within the coarse-tick window of LastSyncedAt,
+	// confirm content via SHA-256 so same-size edits right after a sync are never missed.
+	if hashFn != nil && base.LocalSHA256 != nil && *base.LocalSHA256 != "" &&
+		base.LastSyncedAt > 0 && math.Abs(local.Mtime-base.LastSyncedAt) <= MtimeToleranceSeconds {
+		if digest, err := hashFn(local); err == nil {
+			return digest != *base.LocalSHA256
+		}
 	}
 	return false
 }
@@ -388,6 +399,8 @@ func PlanSync(
 		}
 	}
 
+	actions = suppressUnsafeFolderDeletes(actions, allPaths, localItems, remoteItems)
+
 	sort.Slice(actions, func(i, j int) bool {
 		ki, kj := actionSortKey(actions[i]), actionSortKey(actions[j])
 		if ki.phase != kj.phase {
@@ -399,4 +412,97 @@ func PlanSync(
 		return ki.path < kj.path
 	})
 	return actions
+}
+
+func markAncestors(relPath string, dst map[string]struct{}) {
+	for {
+		idx := strings.LastIndex(relPath, "/")
+		if idx <= 0 {
+			return
+		}
+		relPath = relPath[:idx]
+		dst[relPath] = struct{}{}
+	}
+}
+
+// suppressUnsafeFolderDeletes prevents deleting a parent folder when any descendant
+// is being preserved, uploaded, downloaded, or kept untouched on that side.
+func suppressUnsafeFolderDeletes(
+	actions []models.SyncAction,
+	allPaths []string,
+	localItems map[string]models.LocalItem,
+	remoteItems map[string]models.RemoteItem,
+) []models.SyncAction {
+	actionByPath := make(map[string]models.ActionKind, len(actions))
+	for _, a := range actions {
+		actionByPath[a.RelPath] = a.Kind
+	}
+
+	keepRemoteFolder := make(map[string]struct{})
+	keepLocalFolder := make(map[string]struct{})
+
+	for _, p := range allPaths {
+		kind, hasAction := actionByPath[p]
+		_, hasRemote := remoteItems[p]
+		_, hasLocal := localItems[p]
+
+		// Any path that exists remotely and is not being deleted remotely, OR is being written to remote,
+		// requires all of its ancestor folders on remote to survive.
+		if (hasRemote && (!hasAction || kind != models.ActionDeleteRemote)) ||
+			kind == models.ActionUpload ||
+			kind == models.ActionMkdirRemote ||
+			kind == models.ActionDownload ||
+			kind == models.ActionMkdirLocal ||
+			kind == models.ActionConflictKeepBoth ||
+			kind == models.ActionRecordOnly {
+			markAncestors(p, keepRemoteFolder)
+		}
+
+		// Any path that exists locally and is not being deleted locally, OR is being written locally,
+		// requires all of its ancestor folders locally to survive.
+		if (hasLocal && (!hasAction || kind != models.ActionDeleteLocal)) ||
+			kind == models.ActionDownload ||
+			kind == models.ActionMkdirLocal ||
+			kind == models.ActionConflictKeepBoth {
+			markAncestors(p, keepLocalFolder)
+		}
+	}
+
+	// Track local folders being moved aside by a type-mismatch conflict (local folder vs remote file)
+	// so we don't try to upload their moved descendants in the same pass.
+	movedLocalFolders := make([]string, 0)
+	for _, a := range actions {
+		if a.Kind == models.ActionConflictKeepBoth && a.ItemType == models.ItemTypeFile &&
+			a.LocalItem != nil && a.LocalItem.ItemType == models.ItemTypeFolder {
+			movedLocalFolders = append(movedLocalFolders, a.RelPath+"/")
+		}
+	}
+
+	filtered := actions[:0]
+	for _, a := range actions {
+		if a.Kind == models.ActionDeleteRemote && a.ItemType == models.ItemTypeFolder {
+			if _, protected := keepRemoteFolder[a.RelPath]; protected {
+				continue
+			}
+		}
+		if a.Kind == models.ActionDeleteLocal && a.ItemType == models.ItemTypeFolder {
+			if _, protected := keepLocalFolder[a.RelPath]; protected {
+				continue
+			}
+		}
+		if len(movedLocalFolders) > 0 && (a.Kind == models.ActionUpload || a.Kind == models.ActionMkdirRemote) {
+			skip := false
+			for _, pfx := range movedLocalFolders {
+				if strings.HasPrefix(a.RelPath, pfx) {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
+		}
+		filtered = append(filtered, a)
+	}
+	return filtered
 }

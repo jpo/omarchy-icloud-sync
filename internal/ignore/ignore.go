@@ -157,30 +157,31 @@ func fnmatchCase(s, pat string) bool {
 func compileFnmatch(pat string) *regexp.Regexp {
 	var b strings.Builder
 	b.WriteString("(?s)^")
-	i, n := 0, len(pat)
+	runes := []rune(pat)
+	i, n := 0, len(runes)
 	for i < n {
-		c := pat[i]
+		r := runes[i]
 		i++
-		switch c {
+		switch r {
 		case '*':
 			b.WriteString(".*")
 		case '?':
 			b.WriteByte('.')
 		case '[':
 			j := i
-			if j < n && pat[j] == '!' {
+			if j < n && runes[j] == '!' {
 				j++
 			}
-			if j < n && pat[j] == ']' {
+			if j < n && runes[j] == ']' {
 				j++
 			}
-			for j < n && pat[j] != ']' {
+			for j < n && runes[j] != ']' {
 				j++
 			}
 			if j >= n {
 				b.WriteString(`\[`)
 			} else {
-				stuff := pat[i:j]
+				stuff := string(runes[i:j])
 				stuff = strings.ReplaceAll(stuff, `\`, `\\`)
 				if strings.HasPrefix(stuff, "!") {
 					stuff = "^" + stuff[1:]
@@ -193,9 +194,14 @@ func compileFnmatch(pat string) *regexp.Regexp {
 				i = j + 1
 			}
 		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+			b.WriteString(regexp.QuoteMeta(string(r)))
 		}
 	}
 	b.WriteByte('$')
-	return regexp.MustCompile(b.String())
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		// Malformed bracket expression (e.g., [z-a]): fall back to exact literal matching instead of panicking.
+		return regexp.MustCompile("(?s)^" + regexp.QuoteMeta(pat) + "$")
+	}
+	return re
 }

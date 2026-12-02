@@ -50,6 +50,7 @@ type SyncDaemon struct {
 	forceSync     bool
 	suppressUntil time.Time
 	isSyncing     bool
+	cancelActive  context.CancelFunc
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -94,8 +95,14 @@ func (d *SyncDaemon) wake() {
 	}
 }
 
-// RequestStop signals the daemon loop to exit cleanly.
+// RequestStop signals the daemon loop to exit cleanly and cancels any in-flight sync.
 func (d *SyncDaemon) RequestStop() {
+	d.mu.Lock()
+	cancel := d.cancelActive
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	d.stopOnce.Do(func() { close(d.stopCh) })
 	d.wake()
 }
@@ -383,14 +390,37 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		}()
 	}
 
+	runCtx, runCancel := context.WithCancel(ctx)
+	d.mu.Lock()
+	d.cancelActive = runCancel
+	d.mu.Unlock()
+	defer func() {
+		runCancel()
+		d.mu.Lock()
+		d.cancelActive = nil
+		d.mu.Unlock()
+	}()
+
+	// Check if RequestStop was already called before RunForever set cancelActive.
+	select {
+	case <-d.stopCh:
+		runCancel()
+		return nil
+	default:
+	}
+
 	slog.Info("started icloud-sync daemon",
 		"local_dir", d.Config.LocalDir,
 		"poll_seconds", d.Config.PollIntervalSeconds,
 		"debounce_seconds", d.Config.DebounceSeconds,
 	)
 
-	_, nextInterval := d.RunOnce(ctx)
+	ok, nextInterval := d.RunOnce(runCtx)
 	lastSync := time.Now()
+	var backoffUntil time.Time
+	if !ok {
+		backoffUntil = lastSync.Add(nextInterval)
+	}
 	debounce := time.Duration(d.Config.DebounceSeconds) * time.Second
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -400,7 +430,7 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		case <-d.stopCh:
 			slog.Info("stopped icloud-sync daemon")
 			return nil
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			slog.Info("stopped icloud-sync daemon")
 			return nil
 		case <-d.wakeCh:
@@ -413,8 +443,9 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		if d.forceSync {
 			d.forceSync = false
 			d.dirty = false
+			backoffUntil = time.Time{}
 			shouldRun = true
-		} else if d.dirty && now.Sub(d.lastFSEvent) >= debounce {
+		} else if d.dirty && now.Sub(d.lastFSEvent) >= debounce && !now.Before(backoffUntil) {
 			d.dirty = false
 			shouldRun = true
 		}
@@ -425,8 +456,13 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		}
 
 		if shouldRun {
-			_, nextInterval = d.RunOnce(ctx)
+			ok, nextInterval = d.RunOnce(runCtx)
 			lastSync = time.Now()
+			if !ok {
+				backoffUntil = lastSync.Add(nextInterval)
+			} else {
+				backoffUntil = time.Time{}
+			}
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -91,6 +92,8 @@ func ComputeSHA256(path string) (string, error) {
 }
 
 // ScanLocalTree walks localDir and returns filtered LocalItem snapshots.
+// It resolves a symlinked sync root and fails loudly on unreadable directories
+// so an incomplete local scan never triggers false remote deletions.
 func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]models.LocalItem, error) {
 	items := make(map[string]models.LocalItem)
 	info, err := os.Stat(localDir)
@@ -101,14 +104,34 @@ func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]m
 		return nil, err
 	}
 	if !info.IsDir() {
-		return items, nil
+		return nil, fmt.Errorf("local sync root %q is not a directory", localDir)
 	}
 
-	err = filepath.WalkDir(localDir, func(p string, d fs.DirEntry, walkErr error) error {
+	walkRoot := localDir
+	if resolved, err := filepath.EvalSymlinks(localDir); err == nil {
+		walkRoot = resolved
+	}
+
+	err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			// Ignore errors inside paths excluded by ignore/include rules.
+			if p != walkRoot {
+				if relOS, rerr := filepath.Rel(walkRoot, p); rerr == nil {
+					rel := filepath.ToSlash(relOS)
+					if !pathFilter.ShouldSync(rel, true) && !pathFilter.ShouldSync(rel, false) {
+						if d != nil && d.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+				}
+			}
+			return fmt.Errorf("failed to scan local path %s: %w", p, walkErr)
 		}
-		if p == localDir {
+		if p == walkRoot {
 			return nil
 		}
 		if d.Type()&os.ModeSymlink != 0 {
@@ -117,9 +140,9 @@ func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]m
 			}
 			return nil
 		}
-		relOS, err := filepath.Rel(localDir, p)
+		relOS, err := filepath.Rel(walkRoot, p)
 		if err != nil {
-			return nil
+			return err
 		}
 		rel := filepath.ToSlash(relOS)
 		if d.IsDir() {
@@ -128,12 +151,15 @@ func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]m
 			}
 			st, err := os.Stat(p)
 			if err != nil {
-				return nil
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
 			}
 			items[rel] = models.LocalItem{
 				RelPath:  rel,
 				ItemType: models.ItemTypeFolder,
-				AbsPath:  p,
+				AbsPath:  filepath.Join(localDir, relOS),
 				Size:     0,
 				Mtime:    float64(st.ModTime().UnixNano()) / 1e9,
 			}
@@ -147,12 +173,15 @@ func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]m
 		}
 		st, err := os.Stat(p)
 		if err != nil {
-			return nil
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
 		items[rel] = models.LocalItem{
 			RelPath:  rel,
 			ItemType: models.ItemTypeFile,
-			AbsPath:  p,
+			AbsPath:  filepath.Join(localDir, relOS),
 			Size:     st.Size(),
 			Mtime:    float64(st.ModTime().UnixNano()) / 1e9,
 		}
@@ -287,11 +316,25 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 	if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
 		return "", err
 	}
-	dest := filepath.Join(fallbackDir, filepath.Base(path))
-	if err := movePath(path, dest); err != nil {
-		return "", err
+	info, statErr := os.Stat(path)
+	isFile := statErr == nil && !info.IsDir()
+	baseName := filepath.Base(path)
+	candidate := baseName
+	for counter := 1; ; counter++ {
+		dest := filepath.Join(fallbackDir, candidate)
+		if _, err := os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
+			if err := movePath(path, dest); err != nil {
+				return "", err
+			}
+			return dest, nil
+		}
+		if isFile {
+			stem, ext := splitStemExt(baseName)
+			candidate = fmt.Sprintf("%s.%d%s", stem, counter, ext)
+		} else {
+			candidate = fmt.Sprintf("%s.%d", baseName, counter)
+		}
 	}
-	return dest, nil
 }
 
 // MakeConflictPath generates a unique non-colliding conflict copy path beside localPath.
@@ -410,6 +453,58 @@ func isParallelKind(k models.ActionKind) bool {
 	}
 }
 
+func canonicalDirPath(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
+}
+
+func (e *Engine) verifyBaselineBinding(localDir string, dryRun bool) error {
+	canonDir := canonicalDirPath(localDir)
+	appleID := strings.ToLower(strings.TrimSpace(e.Config.AppleID))
+
+	recordedDir, hasDir, err := e.State.GetMeta("sync_local_dir")
+	if err != nil {
+		return err
+	}
+	if hasDir && recordedDir != "" && recordedDir != canonDir {
+		return fmt.Errorf(
+			"%w: state database %s is bound to local_dir %q, refusing to sync with %q to prevent accidental deletions (remove state.db if you intentionally moved local_dir)",
+			models.ErrICloudSync, e.State.DBPath, recordedDir, canonDir,
+		)
+	}
+
+	recordedAppleID, hasApple, err := e.State.GetMeta("sync_apple_id")
+	if err != nil {
+		return err
+	}
+	if hasApple && recordedAppleID != "" && appleID != "" && !strings.EqualFold(recordedAppleID, appleID) {
+		return fmt.Errorf(
+			"%w: state database %s is bound to Apple ID %q, refusing to sync with %q",
+			models.ErrICloudSync, e.State.DBPath, recordedAppleID, appleID,
+		)
+	}
+
+	if !dryRun {
+		if !hasDir || recordedDir == "" {
+			if err := e.State.SetMeta("sync_local_dir", canonDir); err != nil {
+				return err
+			}
+		}
+		if appleID != "" && (!hasApple || recordedAppleID == "") {
+			if err := e.State.SetMeta("sync_apple_id", appleID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // RunSync performs one complete 3-way sync pass.
 func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncResult, error) {
 	startedAt := nowUnixFloat()
@@ -418,6 +513,9 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		if err := os.MkdirAll(localDir, 0o755); err != nil {
 			return nil, err
 		}
+	}
+	if err := e.verifyBaselineBinding(localDir, opts.DryRun); err != nil {
+		return nil, err
 	}
 
 	pathFilter := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
@@ -524,38 +622,9 @@ func (e *Engine) runStreamingSync(
 
 	hashFn := func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) }
 
-	// 1. Sync root-level files immediately.
-	rootFilesBase := make(map[string]state.SyncRecord)
-	for k, v := range baseline {
-		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
-			rootFilesBase[k] = v
-		}
-	}
-	rootFilesLocal := make(map[string]models.LocalItem)
-	for k, v := range localItems {
-		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
-			rootFilesLocal[k] = v
-		}
-	}
-	rootFilesRemote := make(map[string]models.RemoteItem)
-	for k, v := range rootRemote {
-		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
-			rootFilesRemote[k] = v
-		}
-	}
-	if len(rootFilesBase) > 0 || len(rootFilesLocal) > 0 || len(rootFilesRemote) > 0 {
-		rootActions := planner.PlanSync(rootFilesBase, rootFilesLocal, rootFilesRemote, planner.Options{
-			ConflictPolicy: e.Config.ConflictPolicy,
-			DeletePolicy:   e.Config.DeletePolicy,
-			HashFn:         hashFn,
-		})
-		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
-		if !opts.DryRun && len(rootActions) > 0 {
-			e.executePlan(ctx, rootActions, localDir, result, opts.Progress)
-		}
-	}
-
-	// 2. Collect top-level folders, expanding huge folders (>= 500 files) by 1 level.
+	// 1. Identify top-level entries that are folders on ANY side (including file<->folder type mismatches).
+	// Type-mismatched paths MUST go through the unified subtree planner so PlanSync evaluates the conflict
+	// instead of deleting the remote file before the folder pass runs.
 	topFolderSet := make(map[string]struct{})
 	for k, rec := range baseline {
 		if !strings.Contains(k, "/") && rec.ItemType == models.ItemTypeFolder {
@@ -574,6 +643,44 @@ func (e *Engine) runStreamingSync(
 		}
 	}
 
+	// Sync pure root-level files (paths that are NOT folders on any side) immediately.
+	rootFilesBase := make(map[string]state.SyncRecord)
+	for k, v := range baseline {
+		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
+			if _, isFolderSomewhere := topFolderSet[k]; !isFolderSomewhere {
+				rootFilesBase[k] = v
+			}
+		}
+	}
+	rootFilesLocal := make(map[string]models.LocalItem)
+	for k, v := range localItems {
+		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
+			if _, isFolderSomewhere := topFolderSet[k]; !isFolderSomewhere {
+				rootFilesLocal[k] = v
+			}
+		}
+	}
+	rootFilesRemote := make(map[string]models.RemoteItem)
+	for k, v := range rootRemote {
+		if !strings.Contains(k, "/") && v.ItemType == models.ItemTypeFile {
+			if _, isFolderSomewhere := topFolderSet[k]; !isFolderSomewhere {
+				rootFilesRemote[k] = v
+			}
+		}
+	}
+	if len(rootFilesBase) > 0 || len(rootFilesLocal) > 0 || len(rootFilesRemote) > 0 {
+		rootActions := planner.PlanSync(rootFilesBase, rootFilesLocal, rootFilesRemote, planner.Options{
+			ConflictPolicy: e.Config.ConflictPolicy,
+			DeletePolicy:   e.Config.DeletePolicy,
+			HashFn:         hashFn,
+		})
+		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
+		if !opts.DryRun && len(rootActions) > 0 {
+			e.executePlan(ctx, rootActions, localDir, result, opts.Progress)
+		}
+	}
+
+	// 2. Collect top-level folders, expanding huge folders (>= 500 files) by 1 level.
 	topFolders := make([]string, 0, len(topFolderSet))
 	for k := range topFolderSet {
 		topFolders = append(topFolders, k)
@@ -621,36 +728,6 @@ func (e *Engine) runStreamingSync(
 			}
 
 			prefix := folderName + "/"
-			dirFilesBase := map[string]state.SyncRecord{}
-			for k, v := range baseline {
-				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && v.ItemType == models.ItemTypeFile {
-					dirFilesBase[k] = v
-				}
-			}
-			dirFilesLocal := map[string]models.LocalItem{}
-			for k, v := range localItems {
-				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && v.ItemType == models.ItemTypeFile {
-					dirFilesLocal[k] = v
-				}
-			}
-			dirFilesRemote := map[string]models.RemoteItem{}
-			for k, v := range directChildren {
-				if v.ItemType == models.ItemTypeFile {
-					dirFilesRemote[k] = v
-				}
-			}
-			if len(dirFilesBase) > 0 || len(dirFilesLocal) > 0 || len(dirFilesRemote) > 0 {
-				dfActions := planner.PlanSync(dirFilesBase, dirFilesLocal, dirFilesRemote, planner.Options{
-					ConflictPolicy: e.Config.ConflictPolicy,
-					DeletePolicy:   e.Config.DeletePolicy,
-					HashFn:         hashFn,
-				})
-				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
-				if !opts.DryRun && len(dfActions) > 0 {
-					e.executePlan(ctx, dfActions, localDir, result, opts.Progress)
-				}
-			}
-
 			childFolderSet := make(map[string]struct{})
 			for k, v := range directChildren {
 				if v.ItemType == models.ItemTypeFolder {
@@ -667,6 +744,44 @@ func (e *Engine) runStreamingSync(
 					childFolderSet[k] = struct{}{}
 				}
 			}
+
+			// Sync pure direct files (excluding any child path that is a folder on any side).
+			dirFilesBase := map[string]state.SyncRecord{}
+			for k, v := range baseline {
+				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && v.ItemType == models.ItemTypeFile {
+					if _, isFolder := childFolderSet[k]; !isFolder {
+						dirFilesBase[k] = v
+					}
+				}
+			}
+			dirFilesLocal := map[string]models.LocalItem{}
+			for k, v := range localItems {
+				if strings.HasPrefix(k, prefix) && !strings.Contains(k[len(prefix):], "/") && v.ItemType == models.ItemTypeFile {
+					if _, isFolder := childFolderSet[k]; !isFolder {
+						dirFilesLocal[k] = v
+					}
+				}
+			}
+			dirFilesRemote := map[string]models.RemoteItem{}
+			for k, v := range directChildren {
+				if v.ItemType == models.ItemTypeFile {
+					if _, isFolder := childFolderSet[k]; !isFolder {
+						dirFilesRemote[k] = v
+					}
+				}
+			}
+			if len(dirFilesBase) > 0 || len(dirFilesLocal) > 0 || len(dirFilesRemote) > 0 {
+				dfActions := planner.PlanSync(dirFilesBase, dirFilesLocal, dirFilesRemote, planner.Options{
+					ConflictPolicy: e.Config.ConflictPolicy,
+					DeletePolicy:   e.Config.DeletePolicy,
+					HashFn:         hashFn,
+				})
+				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
+				if !opts.DryRun && len(dfActions) > 0 {
+					e.executePlan(ctx, dfActions, localDir, result, opts.Progress)
+				}
+			}
+
 			childFolders := make([]string, 0, len(childFolderSet))
 			for k := range childFolderSet {
 				childFolders = append(childFolders, k)
@@ -836,7 +951,8 @@ func (e *Engine) executePlan(
 	var phaseMkdirs, phaseTransfers, phaseDeletes []models.SyncAction
 	for _, a := range actions {
 		switch {
-		case a.Kind == models.ActionMkdirLocal || a.Kind == models.ActionMkdirRemote:
+		case a.Kind == models.ActionMkdirLocal || a.Kind == models.ActionMkdirRemote ||
+			(a.Kind == models.ActionConflictKeepBoth && a.ItemType == models.ItemTypeFolder):
 			phaseMkdirs = append(phaseMkdirs, a)
 		case isParallelKind(a.Kind):
 			phaseTransfers = append(phaseTransfers, a)
@@ -932,15 +1048,61 @@ func (e *Engine) executePlan(
 	}
 
 	// Phase 3: Execute deletions sequentially deepest-first.
+	// Build a runtime set of ancestor folders whose descendants were skipped, errored, or preserved
+	// so we never recursively delete a remote folder containing an active or skipped item.
+	protectedRemoteFolders := make(map[string]struct{})
+	markAncestors := func(p string) {
+		for {
+			idx := strings.LastIndex(p, "/")
+			if idx <= 0 {
+				return
+			}
+			p = p[:idx]
+			protectedRemoteFolders[p] = struct{}{}
+		}
+	}
+	for _, n := range result.Skipped {
+		markAncestors(n.RelPath)
+	}
+	for _, n := range result.Errors {
+		markAncestors(n.RelPath)
+	}
+	for _, p := range result.Uploaded {
+		markAncestors(p)
+	}
+	for _, p := range result.Downloaded {
+		markAncestors(p)
+	}
+	for _, p := range result.MkdirRemote {
+		markAncestors(p)
+	}
+	for _, c := range result.Conflicts {
+		markAncestors(c.OriginalPath)
+	}
+
 	for _, action := range phaseDeletes {
 		completed++
 		if progress != nil && progress.OnActionStart != nil {
 			progress.OnActionStart(completed, total, action)
 		}
+		if action.Kind == models.ActionDeleteRemote && action.ItemType == models.ItemTypeFolder {
+			if _, protected := protectedRemoteFolders[action.RelPath]; protected {
+				result.Skipped = append(result.Skipped, models.ItemNote{
+					RelPath: action.RelPath,
+					Message: "remote folder has preserved/skipped/errored descendant; skipping delete",
+				})
+				markAncestors(action.RelPath)
+				if progress != nil && progress.OnActionDone != nil {
+					progress.OnActionDone(completed, total, action, nil)
+				}
+				continue
+			}
+		}
 		err := e.executeAction(ctx, action, localDir, maxBytes, result)
 		if err != nil {
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
 			result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
+			markAncestors(action.RelPath)
 		}
 		if progress != nil && progress.OnActionDone != nil {
 			progress.OnActionDone(completed, total, action, err)
@@ -995,27 +1157,28 @@ func (e *Engine) runTransferIO(
 		if action.LocalItem == nil {
 			return transferOutcome{}, fmt.Errorf("missing local item for upload %s", relPath)
 		}
-		if maxBytes != nil && action.LocalItem.Size > *maxBytes {
+		stBefore, err := os.Stat(localPath)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		if maxBytes != nil && stBefore.Size() > *maxBytes {
 			return transferOutcome{
 				skipped: &models.ItemNote{
 					RelPath: relPath,
-					Message: fmt.Sprintf("local size %d exceeds max_file_size_mb", action.LocalItem.Size),
+					Message: fmt.Sprintf("local size %d exceeds max_file_size_mb", stBefore.Size()),
 				},
 			}, nil
+		}
+		// Hash and stat BEFORE upload so a concurrent edit during upload is never falsely recorded as synced.
+		shaBefore, err := ComputeSHA256(localPath)
+		if err != nil {
+			return transferOutcome{}, err
 		}
 		rem, err := e.Remote.UploadFile(ctx, relPath, localPath, action.RemoteItem)
 		if err != nil {
 			return transferOutcome{}, err
 		}
-		st, err := os.Stat(localPath)
-		if err != nil {
-			return transferOutcome{}, err
-		}
-		sha, err := ComputeSHA256(localPath)
-		if err != nil {
-			return transferOutcome{}, err
-		}
-		rec := buildRecord(relPath, models.ItemTypeFile, rem, st, &sha)
+		rec := buildRecord(relPath, models.ItemTypeFile, rem, stBefore, &shaBefore)
 		return transferOutcome{record: &rec, uploaded: relPath}, nil
 
 	case models.ActionConflictKeepBoth:
@@ -1176,6 +1339,17 @@ func (e *Engine) executeAction(
 					return err
 				}
 			} else {
+				// Revalidate file against the scan snapshot so edits made after scan are never deleted.
+				if action.LocalItem != nil {
+					curMtime := float64(info.ModTime().UnixNano()) / 1e9
+					if info.Size() != action.LocalItem.Size || math.Abs(curMtime-action.LocalItem.Mtime) > planner.LocalMtimeToleranceSeconds {
+						result.Skipped = append(result.Skipped, models.ItemNote{
+							RelPath: relPath,
+							Message: "local file modified after scan; skipping delete",
+						})
+						return nil
+					}
+				}
 				if e.Config.DeletePolicy == config.DeleteTrash {
 					if _, err := MoveToLocalTrash(localPath, localDir); err != nil {
 						return err

@@ -1,6 +1,7 @@
 package icloud
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -959,12 +960,38 @@ func (a *DriveAdapter) fetchFoldersBatch(
 	}
 
 	matched := make([]batchEntryResult, 0, len(batch))
-	for idx, pf := range batch {
+	missingOrIncomplete := false
+	for _, pf := range batch {
 		nodeData := byID[pf.node.DrivewsID()]
-		if nodeData == nil && idx < len(rawResults) {
-			nodeData = rawResults[idx]
+		if nodeData == nil {
+			missingOrIncomplete = true
+			break
+		}
+		if _, hasItems := nodeData["items"].([]any); !hasItems {
+			missingOrIncomplete = true
+			break
 		}
 		matched = append(matched, batchEntryResult{prefix: pf.relPath, node: pf.node, data: nodeData})
+	}
+	if missingOrIncomplete {
+		if isMulti {
+			mid := len(batch) / 2
+			msg := fmt.Sprintf("Splitting incomplete batch (%d -> %d+%d)", len(batch), mid, len(batch)-mid)
+			slog.Warn(msg)
+			if onStatus != nil {
+				onStatus(msg)
+			}
+			left, err := a.fetchFoldersBatch(ctx, batch[:mid], onStatus)
+			if err != nil {
+				return nil, err
+			}
+			right, err := a.fetchFoldersBatch(ctx, batch[mid:], onStatus)
+			if err != nil {
+				return nil, err
+			}
+			return append(left, right...), nil
+		}
+		return nil, fmt.Errorf("incomplete remote folder listing for %s (missing drivewsid match or items array)", batch[0].relPath)
 	}
 	return matched, nil
 }
@@ -1029,11 +1056,19 @@ func (a *DriveAdapter) bfsScan(
 				lastPath = "/"
 			}
 			if entry.data == nil {
-				continue
+				for inFlight > 0 {
+					<-resultsCh
+					inFlight--
+				}
+				return nil, fmt.Errorf("missing folder details for remote folder %s", lastPath)
 			}
 			rawItems, ok := entry.data["items"].([]any)
 			if !ok {
-				continue
+				for inFlight > 0 {
+					<-resultsCh
+					inFlight--
+				}
+				return nil, fmt.Errorf("missing items list for remote folder %s", lastPath)
 			}
 			merged := make(map[string]any, len(entry.node.Data)+len(entry.data))
 			for k, v := range entry.node.Data {
@@ -1318,6 +1353,15 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 		oldNode, _ = a.findChild(ctx, parentNode, filename, false)
 	}
 
+	// Verify local source exists and is a regular file BEFORE modifying or trashing any remote file.
+	st, err := os.Stat(localPath)
+	if err != nil {
+		return models.RemoteItem{}, err
+	}
+	if !st.Mode().IsRegular() {
+		return models.RemoteItem{}, fmt.Errorf("upload source %q is not a regular file", localPath)
+	}
+
 	var trashedID, trashedETag string
 	if oldNode != nil && oldNode.Type() == "file" {
 		etag := ""
@@ -1344,20 +1388,27 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 		}
 	}
 
-	st, err := os.Stat(localPath)
-	if err != nil {
-		return models.RemoteItem{}, err
+	recoverPrevious := func() {
+		if trashedID != "" && trashedETag != "" {
+			if recErr := a.recoverFromTrash(ctx, trashedID, trashedETag); recErr != nil {
+				slog.Warn("failed to recover previous remote version from iCloud Trash", "path", norm, "err", recErr)
+			}
+		}
+	}
+
+	// Re-stat right before sending in case the file vanished while trashing the old version.
+	if st2, statErr := os.Stat(localPath); statErr != nil {
+		recoverPrevious()
+		return models.RemoteItem{}, statErr
+	} else {
+		st = st2
 	}
 
 	_, err = withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
 		return struct{}{}, a.sendFile(ctx, parentNode.DocwsID(), parentNode.Zone(), localPath, filename, st)
 	})
 	if err != nil {
-		if trashedID != "" && trashedETag != "" {
-			if recErr := a.recoverFromTrash(ctx, trashedID, trashedETag); recErr != nil {
-				slog.Warn("failed to recover previous remote version from iCloud Trash", "path", norm, "err", recErr)
-			}
-		}
+		recoverPrevious()
 		return models.RemoteItem{}, err
 	}
 
@@ -1370,20 +1421,7 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 		uploadedNode, _ = a.findChild(ctx, parentNode, filename, true)
 	}
 	if uploadedNode == nil {
-		var fallbackID, fallbackWsid string
-		if existing != nil {
-			fallbackID = existing.RemoteID
-			fallbackWsid = existing.DrivewsID
-		}
-		return models.RemoteItem{
-			RelPath:   norm,
-			ItemType:  models.ItemTypeFile,
-			RemoteID:  fallbackID,
-			DrivewsID: fallbackWsid,
-			Size:      st.Size(),
-			Mtime:     float64(st.ModTime().UnixNano()) / 1e9,
-			Zone:      parentNode.Zone(),
-		}, nil
+		return models.RemoteItem{}, fmt.Errorf("upload committed for %q but replacement file could not be verified in remote folder", norm)
 	}
 	a.setCachedNode(norm, uploadedNode)
 	return nodeToRemoteItem(norm, uploadedNode), nil
@@ -1539,9 +1577,61 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 		return err
 	}
 	defer updResp.Body.Close()
-	updBody, _ := io.ReadAll(updResp.Body)
+	updBody, err := io.ReadAll(updResp.Body)
+	if err != nil {
+		return err
+	}
 	if updResp.StatusCode < 200 || updResp.StatusCode >= 300 {
 		return &APIError{StatusCode: updResp.StatusCode, Reason: parseErrorReason(updBody, updResp.Status), Body: updBody}
+	}
+	if apiErr := checkJSONPayloadError(updResp.StatusCode, updBody); apiErr != nil {
+		return apiErr
+	}
+	return nil
+}
+
+// checkJSONPayloadError detects structured Apple error objects returned inside HTTP 200 JSON responses.
+func checkJSONPayloadError(statusCode int, body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	checkObj := func(m map[string]any) error {
+		for _, k := range []string{"errorMessage", "errorReason", "reason", "error"} {
+			if s, ok := m[k].(string); ok && s != "" {
+				return &APIError{StatusCode: statusCode, Reason: s, Body: body}
+			}
+		}
+		for _, k := range []string{"errorCode", "serverErrorCode"} {
+			if v, ok := m[k]; ok && v != nil {
+				switch t := v.(type) {
+				case float64:
+					if t != 0 {
+						return &APIError{StatusCode: statusCode, Reason: fmt.Sprintf("API error code %.0f", t), Body: body}
+					}
+				case string:
+					if t != "" && t != "0" && !strings.EqualFold(t, "OK") {
+						return &APIError{StatusCode: statusCode, Reason: fmt.Sprintf("API error code %s", t), Body: body}
+					}
+				}
+			}
+		}
+		if status, ok := m["status"].(string); ok && status != "" && !strings.EqualFold(status, "OK") && !strings.EqualFold(status, "SUCCESS") {
+			return &APIError{StatusCode: statusCode, Reason: fmt.Sprintf("API status %s", status), Body: body}
+		}
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		return checkObj(obj)
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal(trimmed, &arr); err == nil {
+		for _, item := range arr {
+			if err := checkObj(item); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
