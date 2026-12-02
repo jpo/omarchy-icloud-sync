@@ -194,8 +194,15 @@ func (c *SyncConfig) Normalize() {
 
 // Validate checks configuration invariants and returns a descriptive error on invalid values.
 func (c *SyncConfig) Validate() error {
-	if c.PasswordRef != "" && !strings.HasPrefix(c.PasswordRef, "op://") {
-		return errors.New("password_ref must be a 1Password secret reference starting with 'op://' (never store a plaintext password in config.toml)")
+	if c.PasswordRef != "" {
+		if !strings.HasPrefix(c.PasswordRef, "op://") {
+			return errors.New("password_ref must be a 1Password secret reference starting with 'op://' (never store a plaintext password in config.toml)")
+		}
+		for _, r := range c.PasswordRef {
+			if r < 0x20 || r == 0x7f {
+				return errors.New("password_ref contains invalid control characters")
+			}
+		}
 	}
 	if c.PollIntervalSeconds < 30 {
 		return errors.New("poll_interval_seconds must be at least 30 seconds to avoid rate limits")
@@ -256,7 +263,7 @@ func Load(path string) (SyncConfig, error) {
 	return cfg, nil
 }
 
-// Save validates and writes SyncConfig to TOML with 0600 permissions.
+// Save validates and atomically writes SyncConfig to TOML with 0600 permissions inside a 0700 directory.
 func Save(cfg SyncConfig, path string) (string, error) {
 	cfg.Normalize()
 	if err := cfg.Validate(); err != nil {
@@ -265,7 +272,8 @@ func Save(cfg SyncConfig, path string) (string, error) {
 	if path == "" {
 		path = GetConfigPath()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if _, err := EnsurePrivateDir(dir); err != nil {
 		return "", err
 	}
 	var buf bytes.Buffer
@@ -273,7 +281,32 @@ func Save(cfg SyncConfig, path string) (string, error) {
 	if err := enc.Encode(cfg); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".config.toml.tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
 		return "", err
 	}
 	_ = os.Chmod(path, 0o600)

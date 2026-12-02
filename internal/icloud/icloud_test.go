@@ -94,6 +94,7 @@ func TestSessionCookieAndHeaderPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	icloud.AllowTestHTTPForSession(s1)
 	resp, err := s1.Do(context.Background(), http.MethodGet, srv.URL+"/test", icloud.RequestOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -285,6 +286,7 @@ func TestSessionIsolationAndLogoutPreventsResurrection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	icloud.AllowTestHTTPForSession(s)
 	done := make(chan error, 1)
 	go func() {
 		resp, err := s.Do(context.Background(), http.MethodGet, srv.URL+"/slow", icloud.RequestOptions{})
@@ -719,6 +721,7 @@ func TestStaleSessionDoesNotOverwriteFreshLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	icloud.AllowTestHTTPForSession(sOld)
 	r1, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-old", icloud.RequestOptions{})
 	_ = r1.Body.Close()
 
@@ -728,6 +731,7 @@ func TestStaleSessionDoesNotOverwriteFreshLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	icloud.AllowTestHTTPForSession(sNew)
 	r2, _ := sNew.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-new", icloud.RequestOptions{})
 	_ = r2.Body.Close()
 

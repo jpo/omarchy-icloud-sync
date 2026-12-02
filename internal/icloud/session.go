@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,6 +53,7 @@ type StoredCookie struct {
 	Expires  time.Time `json:"expires,omitempty"`
 	Secure   bool      `json:"secure,omitempty"`
 	HttpOnly bool      `json:"http_only,omitempty"`
+	HostOnly bool      `json:"host_only,omitempty"`
 }
 
 // PersistedSession holds saved cookies and Apple auth headers/tokens on disk (0600).
@@ -75,10 +77,11 @@ type Session struct {
 	generation     string
 	homeURL        string
 	clientID       string
-	data           map[string]string
-	cookies        []StoredCookie
-	httpClient     *http.Client
-	noRedirHTTP    *http.Client
+	data               map[string]string
+	cookies            []StoredCookie
+	httpClient         *http.Client
+	noRedirHTTP        *http.Client
+	allowTestEndpoints bool
 }
 
 var (
@@ -187,13 +190,16 @@ func NewSession(appleID, sessionDir, homeURL string) (*Session, error) {
 		homeURL:     homeURL,
 		clientID:    strings.ToLower(uuid.New().String()),
 		data:        make(map[string]string),
-		httpClient:  &http.Client{Transport: transport},
 		noRedirHTTP: &http.Client{
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
+	}
+	s.httpClient = &http.Client{
+		Transport:     transport,
+		CheckRedirect: s.checkRedirect,
 	}
 	s.load()
 	return s, nil
@@ -309,16 +315,121 @@ func (s *Session) GetCookie(name string) string {
 	return ""
 }
 
-func domainMatches(host, cookieDomain string) bool {
+var (
+	trustedAppleAuthSuffixes = []string{
+		"apple.com",
+		"icloud.com",
+		"icloud.com.cn",
+	}
+	trustedAppleTransferSuffixes = []string{
+		"icloud.com",
+		"icloud.com.cn",
+		"icloud-content.com",
+		"icloud-content.com.cn",
+		"apple.com",
+		"apple-cloudkit.com",
+		"apple-cloudkit.com.cn",
+		"cdn-apple.com",
+		"mzstatic.com",
+	}
+)
+
+func isAllowedHostSuffix(host string, suffixes []string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || net.ParseIP(h) != nil {
+		return false
+	}
+	for _, sfx := range suffixes {
+		if h == sfx || strings.HasSuffix(h, "."+sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTrustedAppleAuthHost(host string) bool {
+	return isAllowedHostSuffix(host, trustedAppleAuthSuffixes)
+}
+
+func isTrustedAppleTransferHost(host string) bool {
+	return isAllowedHostSuffix(host, trustedAppleTransferSuffixes)
+}
+
+// readBoundedBody reads at most limit bytes from r, failing if the stream exceeds limit.
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(r)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("HTTP response body exceeded %d byte safety limit", limit)
+	}
+	return data, nil
+}
+
+func cookieDomainAllowed(respHost, cookieDomain string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(respHost), "."))
+	cd := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(cookieDomain), "."), "."))
+	if h == "" || cd == "" {
+		return false
+	}
+	if h == cd {
+		return true
+	}
+	// Reject bare TLDs (e.g., "com") and IP literals for domain-wide cookies.
+	if net.ParseIP(h) != nil || !strings.Contains(cd, ".") {
+		return false
+	}
+	return strings.HasSuffix(h, "."+cd)
+}
+
+func domainMatches(host, cookieDomain string, hostOnly bool) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	cd := strings.ToLower(strings.TrimPrefix(cookieDomain, "."))
+	cd := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(cookieDomain, "."), "."))
 	if cd == "" {
 		return false
 	}
 	if host == cd {
 		return true
 	}
+	if hostOnly {
+		return false
+	}
 	return strings.HasSuffix(host, "."+cd)
+}
+
+func (s *Session) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !s.allowTestEndpoints && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing non-HTTPS redirect to %q", req.URL.Redacted())
+	}
+	// Always re-evaluate cookies for the redirect target instead of forwarding stale Cookie headers.
+	req.Header.Del("Cookie")
+	if len(via) > 0 {
+		prevHost := via[len(via)-1].URL.Hostname()
+		if !strings.EqualFold(req.URL.Hostname(), prevHost) {
+			for _, h := range []string{
+				"Authorization",
+				"Origin",
+				"Referer",
+				"scnt",
+				"X-Apple-ID-Session-Id",
+				"X-Apple-Auth-Attributes",
+				"X-Apple-Session-Token",
+				"X-Apple-TwoSV-Trust-Token",
+				"X-Apple-OAuth-Grant-Code",
+			} {
+				req.Header.Del(h)
+			}
+		}
+	}
+	s.attachCookies(req)
+	return nil
 }
 
 func pathMatches(reqPath, cookiePath string) bool {
@@ -353,34 +464,49 @@ func (s *Session) attachCookies(req *http.Request) {
 		if c.Secure && !isHTTPS {
 			continue
 		}
-		if !domainMatches(host, c.Domain) || !pathMatches(reqPath, c.Path) {
+		if !domainMatches(host, c.Domain, c.HostOnly) || !pathMatches(reqPath, c.Path) {
 			continue
 		}
 		req.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
 	}
 }
 
-func (s *Session) absorbResponse(reqURL *url.URL, resp *http.Response) {
+func (s *Session) absorbResponse(respURL *url.URL, resp *http.Response) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	respHost := ""
+	if respURL != nil {
+		respHost = respURL.Hostname()
+	}
+
 	changed := false
-	for headerName, sessionKey := range headerToSessionKey {
-		if val := resp.Header.Get(headerName); val != "" {
-			if s.data[sessionKey] != val {
-				s.data[sessionKey] = val
-				changed = true
+	if s.allowTestEndpoints || isTrustedAppleAuthHost(respHost) {
+		for headerName, sessionKey := range headerToSessionKey {
+			if val := resp.Header.Get(headerName); val != "" {
+				if s.data[sessionKey] != val {
+					s.data[sessionKey] = val
+					changed = true
+				}
 			}
 		}
 	}
 
 	now := time.Now()
 	for _, rc := range resp.Cookies() {
-		domain := rc.Domain
-		if domain == "" {
-			domain = reqURL.Hostname()
+		hostOnly := strings.TrimSpace(rc.Domain) == ""
+		var domain string
+		if hostOnly {
+			domain = strings.ToLower(strings.TrimSuffix(respHost, "."))
+		} else {
+			domain = strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(rc.Domain), "."), "."))
+			if !cookieDomainAllowed(respHost, domain) {
+				continue
+			}
 		}
-		domain = strings.ToLower(strings.TrimPrefix(domain, "."))
+		if domain == "" {
+			continue
+		}
 		cPath := rc.Path
 		if cPath == "" {
 			cPath = "/"
@@ -396,7 +522,7 @@ func (s *Session) absorbResponse(reqURL *url.URL, resp *http.Response) {
 
 		idx := -1
 		for i, existing := range s.cookies {
-			if existing.Name == rc.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cPath {
+			if existing.Name == rc.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cPath && existing.HostOnly == hostOnly {
 				idx = i
 				break
 			}
@@ -418,6 +544,7 @@ func (s *Session) absorbResponse(reqURL *url.URL, resp *http.Response) {
 			Expires:  expires,
 			Secure:   rc.Secure,
 			HttpOnly: rc.HttpOnly,
+			HostOnly: hostOnly,
 		}
 		if idx >= 0 {
 			s.cookies[idx] = sc
@@ -459,6 +586,9 @@ func (s *Session) Do(ctx context.Context, method, rawURL string, opts RequestOpt
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
+	}
+	if !s.allowTestEndpoints && !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("refusing non-HTTPS request to %q", u.Redacted())
 	}
 	if len(opts.Params) > 0 {
 		q := u.Query()
@@ -519,7 +649,11 @@ func (s *Session) Do(ctx context.Context, method, rawURL string, opts RequestOpt
 	if cancel != nil {
 		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel}
 	}
-	s.absorbResponse(u, resp)
+	respURL := u
+	if resp.Request != nil && resp.Request.URL != nil {
+		respURL = resp.Request.URL
+	}
+	s.absorbResponse(respURL, resp)
 	return resp, nil
 }
 
@@ -541,6 +675,11 @@ func ReadPasswordFrom1Password(ctx context.Context, passwordRef string) (string,
 	if !strings.HasPrefix(ref, "op://") {
 		return "", fmt.Errorf("%w: password_ref must be a 1Password secret reference starting with 'op://'", models.ErrICloudSync)
 	}
+	for _, r := range ref {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: password_ref contains invalid control characters", models.ErrICloudSync)
+		}
+	}
 	opBin, err := exec.LookPath("op")
 	if err != nil {
 		return "", fmt.Errorf("%w: 1Password CLI ('op') not found on PATH; install 1Password CLI or use --prompt-password", models.ErrICloudSync)
@@ -548,7 +687,7 @@ func ReadPasswordFrom1Password(ctx context.Context, passwordRef string) (string,
 	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, opBin, "read", "--no-newline", ref)
+	cmd := exec.CommandContext(cmdCtx, opBin, "read", "--no-newline", "--", ref)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

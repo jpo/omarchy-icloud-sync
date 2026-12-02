@@ -99,6 +99,7 @@ func formatIntComma(n int) string {
 }
 
 func truncatePath(p string, maxLen int) string {
+	p = sanitizeTerminal(p)
 	if len(p) <= maxLen {
 		return p
 	}
@@ -106,6 +107,20 @@ func truncatePath(p string, maxLen int) string {
 		return p[:maxLen]
 	}
 	return "..." + p[len(p)-(maxLen-3):]
+}
+
+// sanitizeTerminal neutralizes ANSI/control characters in untrusted strings (e.g. remote filenames or API errors).
+func sanitizeTerminal(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte('?')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func promptLine(in *bufio.Reader, out io.Writer, label, def string) (string, error) {
@@ -566,7 +581,7 @@ func newLsCmd() *cobra.Command {
 				if item.ItemType != models.ItemTypeFolder {
 					sizeStr = formatSize(item.Size)
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", kind, sizeStr, formatTS(item.Mtime), path.Base(item.RelPath))
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", kind, sizeStr, formatTS(item.Mtime), sanitizeTerminal(path.Base(item.RelPath)))
 			}
 			_ = tw.Flush()
 			return nil
@@ -685,7 +700,7 @@ func newDuCmd() *cobra.Command {
 				if it.ItemType != models.ItemTypeFolder || it.AssetQuota != nil {
 					sizeStr = formatSize(itemBytes(it))
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", kind, filesStr, directStr, sizeStr, path.Base(it.RelPath))
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", kind, filesStr, directStr, sizeStr, sanitizeTerminal(path.Base(it.RelPath)))
 			}
 			_ = tw.Flush()
 
@@ -789,7 +804,7 @@ func newSyncCmd() *cobra.Command {
 						if estFiles != nil {
 							hint = fmt.Sprintf(" (~%s files)", formatIntComma(*estFiles))
 						}
-						currentSubtree = fmt.Sprintf("[%d/%d] %s", idx, total, unitRel)
+						currentSubtree = fmt.Sprintf("[%d/%d] %s", idx, total, sanitizeTerminal(unitRel))
 						statusLine(fmt.Sprintf("Scanning %s%s...", currentSubtree, hint))
 					},
 					OnScanRemote: func(folders, items int, currentPath string) {
@@ -807,7 +822,7 @@ func newSyncCmd() *cobra.Command {
 						if dryRun {
 							if len(unitRes.ActionsPlanned) > 0 {
 								clearLine()
-								fmt.Fprintf(out, "[%d/%d] %s: %d action(s) planned\n", idx, total, unitRel, len(unitRes.ActionsPlanned))
+								fmt.Fprintf(out, "[%d/%d] %s: %d action(s) planned\n", idx, total, sanitizeTerminal(unitRel), len(unitRes.ActionsPlanned))
 							}
 							return
 						}
@@ -832,7 +847,7 @@ func newSyncCmd() *cobra.Command {
 								parts = append(parts, fmt.Sprintf("%d errors", len(unitRes.Errors)))
 							}
 							clearLine()
-							fmt.Fprintf(out, "✓ [%d/%d] %s (%s)\n", idx, total, unitRel, strings.Join(parts, " "))
+							fmt.Fprintf(out, "✓ [%d/%d] %s (%s)\n", idx, total, sanitizeTerminal(unitRel), strings.Join(parts, " "))
 						}
 					},
 					OnActionStart: func(idx, total int, act models.SyncAction) {
@@ -847,7 +862,7 @@ func newSyncCmd() *cobra.Command {
 					OnActionDone: func(_, _ int, act models.SyncAction, err error) {
 						if err != nil {
 							clearLine()
-							fmt.Fprintf(out, "Error (%s %s): %v\n", act.Kind, act.RelPath, err)
+							fmt.Fprintf(out, "Error (%s %s): %s\n", act.Kind, sanitizeTerminal(act.RelPath), sanitizeTerminal(err.Error()))
 						}
 					},
 				}
@@ -873,7 +888,7 @@ func newSyncCmd() *cobra.Command {
 				tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 				fmt.Fprintln(tw, "ACTION\tTYPE\tPATH\tREASON")
 				for _, a := range result.ActionsPlanned {
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.Kind, a.ItemType, a.RelPath, a.Reason)
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.Kind, a.ItemType, sanitizeTerminal(a.RelPath), sanitizeTerminal(a.Reason))
 				}
 				_ = tw.Flush()
 				return nil
@@ -889,19 +904,19 @@ func newSyncCmd() *cobra.Command {
 			if len(result.Conflicts) > 0 {
 				fmt.Fprintln(out, "Conflicts preserved (keep-both):")
 				for _, c := range result.Conflicts {
-					fmt.Fprintf(out, "  %s  ->  local copy kept at %s\n", c.OriginalPath, c.ConflictCopy)
+					fmt.Fprintf(out, "  %s  ->  local copy kept at %s\n", sanitizeTerminal(c.OriginalPath), sanitizeTerminal(c.ConflictCopy))
 				}
 			}
 			if len(result.Skipped) > 0 {
 				fmt.Fprintln(out, "Skipped items:")
 				for _, s := range result.Skipped {
-					fmt.Fprintf(out, "  %s: %s\n", s.RelPath, s.Message)
+					fmt.Fprintf(out, "  %s: %s\n", sanitizeTerminal(s.RelPath), sanitizeTerminal(s.Message))
 				}
 			}
 			if len(result.Errors) > 0 {
 				fmt.Fprintln(out, "Errors:")
 				for _, e := range result.Errors {
-					fmt.Fprintf(out, "  %s: %s\n", e.RelPath, e.Message)
+					fmt.Fprintf(out, "  %s: %s\n", sanitizeTerminal(e.RelPath), sanitizeTerminal(e.Message))
 				}
 				return &ExitError{Code: 1}
 			}
@@ -1021,7 +1036,7 @@ func newStatusCmd() *cobra.Command {
 							lastRun.Status, formatTS(lastRun.FinishedAt),
 							lastRun.Uploaded, lastRun.Downloaded, lastRun.Conflicts, lastRun.Errors)
 						if lastRun.Message != "" {
-							fmt.Fprintf(tw, "Last message\t%s\n", lastRun.Message)
+							fmt.Fprintf(tw, "Last message\t%s\n", sanitizeTerminal(lastRun.Message))
 						}
 					}
 				}

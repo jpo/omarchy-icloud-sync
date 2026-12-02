@@ -8,6 +8,9 @@ Type=simple
 ExecStart=%h/.local/bin/icloud-sync daemon
 Restart=on-failure
 RestartSec=30
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
 
 [Install]
 WantedBy=default.target

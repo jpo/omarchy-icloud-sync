@@ -21,6 +21,7 @@ const (
 	clientMasteringNumber = "2534B22"
 	pcsSleepTime          = 5 * time.Second
 	pcsMaxRetries         = 10
+	maxAuthResponseBytes  = 4 << 20 // 4 MiB safety cap on auth/setup JSON responses
 )
 
 // APIError captures an HTTP or JSON error returned by Apple's iCloud APIs.
@@ -286,7 +287,10 @@ func (c *Client) validateToken(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
@@ -318,7 +322,10 @@ func (c *Client) authenticateWithToken(ctx context.Context, requireTrust bool) e
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
@@ -379,7 +386,10 @@ func (c *Client) srpLogin(ctx context.Context, password string) error {
 		return err
 	}
 	defer initResp.Body.Close()
-	initBody, _ := io.ReadAll(initResp.Body)
+	initBody, err := readBoundedBody(initResp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 	if initResp.StatusCode < 200 || initResp.StatusCode >= 300 {
 		return &models.AuthRequiredError{
 			Msg: fmt.Sprintf("Failed to initiate Apple SRP authentication (HTTP %d): %s", initResp.StatusCode, parseErrorReason(initBody, initResp.Status)),
@@ -434,7 +444,10 @@ func (c *Client) srpLogin(ctx context.Context, password string) error {
 		return err
 	}
 	defer compResp.Body.Close()
-	compBody, _ := io.ReadAll(compResp.Body)
+	compBody, err := readBoundedBody(compResp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 
 	if compResp.StatusCode == http.StatusConflict {
 		// 409 indicates HSA2 2FA challenge required
@@ -464,7 +477,10 @@ func (c *Client) probeMFAChallenge(ctx context.Context) {
 		return
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return
+	}
 
 	var opts map[string]any
 	if err := json.Unmarshal(body, &opts); err != nil {
@@ -513,7 +529,10 @@ func (c *Client) RequestSMSCode(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
@@ -566,7 +585,10 @@ func (c *Client) Validate2FACode(ctx context.Context, code string) (bool, error)
 		return false, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return false, err
+	}
 
 	accepted := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if !accepted && resp.StatusCode == http.StatusConflict {
@@ -605,7 +627,10 @@ func (c *Client) TrustSession(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
@@ -623,7 +648,10 @@ func (c *Client) ListTrustedDevices(ctx context.Context) ([]TrustedDevice, error
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
@@ -658,7 +686,10 @@ func (c *Client) SendVerificationCode(ctx context.Context, dev TrustedDevice) (b
 		return false, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return false, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false, &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
@@ -710,6 +741,9 @@ func (c *Client) GetWebserviceURL(key string) (string, error) {
 	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Hostname() == "" {
 		return "", fmt.Errorf("%w: iCloud webservice %q returned invalid URL %q", models.ErrICloudSync, key, rawURL)
 	}
+	if !c.session.allowTestEndpoints && !isTrustedAppleTransferHost(parsed.Hostname()) {
+		return "", fmt.Errorf("%w: iCloud webservice %q returned untrusted host %q", models.ErrICloudSync, key, parsed.Hostname())
+	}
 	return strings.TrimRight(rawURL, "/"), nil
 }
 
@@ -727,7 +761,10 @@ func (c *Client) EnsureDrivePCS(ctx context.Context) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, maxAuthResponseBytes)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Non-fatal if endpoint returns 4xx/5xx on standard accounts; let Drive call surface real auth issues.
 		slog.Debug("requestWebAccessState returned non-2xx", "status", resp.StatusCode)
@@ -765,7 +802,7 @@ func (c *Client) EnsureDrivePCS(ctx context.Context) error {
 			if err != nil {
 				break
 			}
-			b2, _ := io.ReadAll(r2.Body)
+			b2, _ := readBoundedBody(r2.Body, maxAuthResponseBytes)
 			_ = r2.Body.Close()
 			var s2 struct {
 				IsDeviceConsentedPCS bool `json:"isDeviceConsentedForPCS"`
@@ -790,8 +827,11 @@ func (c *Client) EnsureDrivePCS(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		b, _ := io.ReadAll(r.Body)
+		b, err := readBoundedBody(r.Body, maxAuthResponseBytes)
 		_ = r.Body.Close()
+		if err != nil {
+			return err
+		}
 		var pr struct {
 			Status  string `json:"status"`
 			Message string `json:"message"`

@@ -120,6 +120,12 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync status` | Show config, auth session age, tracked items, last sync, and service state |
 | `icloud-sync service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the `systemd --user` service |
 
+## Security Notes
+
+- **Session tokens at rest**: Trusted iCloud session cookies and tokens are stored in `~/.local/state/icloud-sync/session/*.session.json` (`0600` file inside a `0700` directory) alongside `~/.local/state/icloud-sync/state.db` (`0600`) and `~/.config/icloud-sync/config.toml` (`0600` inside a `0700` directory). While protected from other OS users, any process running under your own Linux user account can read cached session tokens until you run `icloud-sync logout` or Apple expires the trust window (~30 days).
+- **Passwords**: Plaintext passwords are rejected in `config.toml`; use `password_ref = "op://..."` (1Password CLI) or interactive terminal prompts.
+- **Filesystem & network hardening**: Remote filenames are validated against path traversal and control characters, local operations enforce symlink/root confinement beneath `local_dir`, `max_file_size_mb` is enforced on the download stream itself, and all iCloud API/transfer requests require HTTPS to verified Apple/iCloud domains.
+
 ## Compatibility Notes (Migrating from v0.1 Python)
 
 - `~/.config/icloud-sync/config.toml`, `.icloudignore`, and `~/.local/state/icloud-sync/state.db` are **100% compatible** — no re-sync or reconfiguration needed.

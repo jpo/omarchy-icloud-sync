@@ -1,6 +1,7 @@
 package state_test
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -74,5 +75,37 @@ func TestStateStoreOperations(t *testing.T) {
 	ts, err := st.GetLastAuthTime()
 	if err != nil || ts == nil || *ts != 1700000000.5 {
 		t.Fatalf("GetLastAuthTime = %v, %v", ts, err)
+	}
+}
+
+func TestStateOpenPrivatePermissionsAndSpecialURIPath(t *testing.T) {
+	base := t.TempDir()
+	// Include URI special chars (?, #, %, space) to verify SQLite URI escaping.
+	dir := filepath.Join(base, "dir?mode=ro#frag%20space")
+	dbPath := filepath.Join(dir, "state.db")
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open with special chars failed: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.SetMeta("k", "v"); err != nil {
+		t.Fatalf("SetMeta failed (URI injection would make DB read-only!): %v", err)
+	}
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("state dir perm = %o, want 0700", perm)
+	}
+	dbInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dbInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("state.db perm = %o, want 0600", perm)
 	}
 }

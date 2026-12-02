@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,6 +38,36 @@ func New(appName string, minInterval time.Duration) *Notifier {
 	}
 }
 
+// sanitizeNotificationText strips control characters, escapes Pango/XML markup, and bounds length.
+func sanitizeNotificationText(s string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	count := 0
+	for _, r := range s {
+		if maxRunes > 0 && count >= maxRunes {
+			b.WriteString("...")
+			break
+		}
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			count++
+			continue
+		}
+		switch r {
+		case '&':
+			b.WriteString("&amp;")
+		case '<':
+			b.WriteString("&lt;")
+		case '>':
+			b.WriteString("&gt;")
+		default:
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // Send dispatches a desktop notification unless rate-limited or notify-send is unavailable.
 func (n *Notifier) Send(title, body string, urgency Urgency, categoryKey string) bool {
 	if urgency == "" {
@@ -59,13 +90,17 @@ func (n *Notifier) Send(title, body string, urgency Urgency, categoryKey string)
 		return false
 	}
 
+	safeTitle := sanitizeNotificationText(title, 200)
+	safeBody := sanitizeNotificationText(body, 512)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary,
 		"--app-name", n.AppName,
 		"--urgency", string(urgency),
-		title,
-		body,
+		"--",
+		safeTitle,
+		safeBody,
 	)
 	if err := cmd.Run(); err != nil {
 		slog.Debug("failed to send desktop notification", "err", err)

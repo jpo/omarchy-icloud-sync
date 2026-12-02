@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -41,6 +42,12 @@ func TestConfigRoundTripAndValidation(t *testing.T) {
 	if len(loaded.IncludeFolders) != 2 || loaded.IncludeFolders[0] != "Documents" || loaded.IncludeFolders[1] != "Notes" {
 		t.Errorf("IncludeFolders = %v", loaded.IncludeFolders)
 	}
+	if fi, err := os.Stat(cfgPath); err == nil && fi.Mode().Perm() != 0o600 {
+		t.Errorf("config.toml perm = %o, want 0600", fi.Mode().Perm())
+	}
+	if di, err := os.Stat(filepath.Dir(cfgPath)); err == nil && di.Mode().Perm() != 0o700 {
+		t.Errorf("config dir perm = %o, want 0700", di.Mode().Perm())
+	}
 }
 
 func TestConfigValidationRejectsBadValues(t *testing.T) {
@@ -53,6 +60,11 @@ func TestConfigValidationRejectsBadValues(t *testing.T) {
 			name:   "plaintext password",
 			mutate: func(c *config.SyncConfig) { c.PasswordRef = "secret123" },
 			want:   "op://",
+		},
+		{
+			name:   "control chars in password_ref",
+			mutate: func(c *config.SyncConfig) { c.PasswordRef = "op://Vault/Item/pw\n--evil" },
+			want:   "control characters",
 		},
 		{
 			name:   "poll interval too small",

@@ -71,10 +71,20 @@ type SRPProtocol string
 const (
 	SRPProtocolS2K   SRPProtocol = "s2k"
 	SRPProtocolS2KFO SRPProtocol = "s2k_fo"
+
+	minSRPIterations = 1000
+	maxSRPIterations = 1_000_000
+	minSRPSaltBytes  = 8
 )
 
 // EncodeSRPPassword derives Apple's 32-byte PBKDF2-HMAC-SHA256 password key.
 func EncodeSRPPassword(password string, salt []byte, iterations int, protocol SRPProtocol) ([]byte, error) {
+	if len(salt) < minSRPSaltBytes {
+		return nil, fmt.Errorf("SRP salt too short (%d bytes; minimum %d)", len(salt), minSRPSaltBytes)
+	}
+	if iterations < minSRPIterations || iterations > maxSRPIterations {
+		return nil, fmt.Errorf("SRP PBKDF2 iterations %d out of allowed bounds [%d, %d]", iterations, minSRPIterations, maxSRPIterations)
+	}
 	pwHash := sha256.Sum256([]byte(password))
 	var digest []byte
 	switch protocol {

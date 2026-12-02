@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -77,9 +78,163 @@ func FolderFingerprintMatches(remote models.RemoteItem, cached state.FolderFinge
 		remote.AssetQuota != nil && cached.AssetQuota != nil && *remote.AssetQuota == *cached.AssetQuota
 }
 
-// ComputeSHA256 computes the hex SHA-256 digest of a file.
+type maxDownloadBytesKey struct{}
+
+// WithMaxDownloadBytes attaches a hard download byte limit to ctx for DownloadFile backends.
+func WithMaxDownloadBytes(ctx context.Context, limit *int64) context.Context {
+	if limit == nil || *limit <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, maxDownloadBytesKey{}, *limit)
+}
+
+// MaxDownloadBytesFromContext returns the hard download byte limit from ctx, if configured.
+func MaxDownloadBytesFromContext(ctx context.Context) (int64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(maxDownloadBytesKey{}).(int64)
+	if !ok || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// openRegularNoFollow opens a regular file without following a final symlink.
+func openRegularNoFollow(filePath string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("path %q is not a regular file", filePath)
+	}
+	return f, fi, nil
+}
+
+// isSafeRelPath validates that relPath is a clean relative POSIX path with no traversal or control chars.
+func isSafeRelPath(relPath string) bool {
+	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.HasSuffix(relPath, "/") {
+		return false
+	}
+	if strings.ContainsAny(relPath, "\\\x00") {
+		return false
+	}
+	for _, r := range relPath {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(relPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// safeResolveLocalPath joins relPath under localDir and verifies it cannot escape localDir.
+func safeResolveLocalPath(localDir, relPath string) (string, error) {
+	if !isSafeRelPath(relPath) {
+		return "", fmt.Errorf("unsafe relative path %q rejected", relPath)
+	}
+	cleanRoot := filepath.Clean(localDir)
+	target := filepath.Join(cleanRoot, filepath.FromSlash(relPath))
+	rel, err := filepath.Rel(cleanRoot, target)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve %q under %q: %w", relPath, localDir, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path traversal rejected for %q", relPath)
+	}
+	return target, nil
+}
+
+// checkNoSymlinkComponents verifies no existing path component of relPath beneath localDir is a symlink.
+func checkNoSymlinkComponents(localDir, relPath string) error {
+	if !isSafeRelPath(relPath) {
+		return fmt.Errorf("unsafe relative path %q rejected", relPath)
+	}
+	root, err := os.OpenRoot(canonicalDirPath(localDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+
+	cur := ""
+	for _, seg := range strings.Split(relPath, "/") {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+		info, err := root.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("refusing unsafe path %q: %w", relPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to follow symlink component %q inside local_dir", cur)
+		}
+	}
+	return nil
+}
+
+// mkdirAllUnderRoot creates relDir and its parents strictly beneath localDir without following symlinks.
+func mkdirAllUnderRoot(localDir, relDir string) error {
+	if relDir == "" || relDir == "." {
+		return nil
+	}
+	if !isSafeRelPath(relDir) {
+		return fmt.Errorf("unsafe relative directory %q rejected", relDir)
+	}
+	root, err := os.OpenRoot(canonicalDirPath(localDir))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	cur := ""
+	for _, seg := range strings.Split(relDir, "/") {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+		info, err := root.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to traverse symlink %q inside local_dir", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("path component %q is not a directory", cur)
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// ComputeSHA256 computes the hex SHA-256 digest of a regular file without following symlinks.
 func ComputeSHA256(path string) (string, error) {
-	f, err := os.Open(path)
+	f, _, err := openRegularNoFollow(path)
 	if err != nil {
 		return "", err
 	}
@@ -229,7 +384,7 @@ func movePath(src, dst string) error {
 }
 
 func copyFile(src, dst string, mode fs.FileMode) error {
-	in, err := os.Open(src)
+	in, _, err := openRegularNoFollow(src)
 	if err != nil {
 		return err
 	}
@@ -250,6 +405,12 @@ func copyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		rel, err := filepath.Rel(src, p)
 		if err != nil {
 			return err
@@ -261,6 +422,9 @@ func copyDir(src, dst string) error {
 		}
 		if d.IsDir() {
 			return os.MkdirAll(target, info.Mode())
+		}
+		if !d.Type().IsRegular() {
+			return nil
 		}
 		return copyFile(p, target, info.Mode())
 	})
@@ -278,7 +442,7 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 
 	if err := os.MkdirAll(trashFiles, 0o755); err == nil {
 		if err2 := os.MkdirAll(trashInfo, 0o755); err2 == nil {
-			info, statErr := os.Stat(path)
+			info, statErr := os.Lstat(path)
 			isFile := statErr == nil && !info.IsDir()
 			baseName := filepath.Base(path)
 			candidate := baseName
@@ -316,7 +480,7 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 	if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
 		return "", err
 	}
-	info, statErr := os.Stat(path)
+	info, statErr := os.Lstat(path)
 	isFile := statErr == nil && !info.IsDir()
 	baseName := filepath.Base(path)
 	candidate := baseName
@@ -349,7 +513,7 @@ func MakeConflictPath(localPath string) string {
 	parent := filepath.Dir(localPath)
 	baseName := filepath.Base(localPath)
 
-	info, statErr := os.Stat(localPath)
+	info, statErr := os.Lstat(localPath)
 	if statErr == nil && info.IsDir() {
 		base := fmt.Sprintf("%s.conflict-%s-%s", baseName, host, stamp)
 		candidate := filepath.Join(parent, base)
@@ -1218,7 +1382,14 @@ func (e *Engine) runTransferIO(
 	maxBytes *int64,
 ) (transferOutcome, error) {
 	relPath := action.RelPath
-	localPath := filepath.Join(localDir, filepath.FromSlash(relPath))
+	localPath, err := safeResolveLocalPath(localDir, relPath)
+	if err != nil {
+		return transferOutcome{}, err
+	}
+	if err := checkNoSymlinkComponents(localDir, relPath); err != nil {
+		return transferOutcome{}, err
+	}
+	parentRel := path.Dir(relPath)
 
 	switch action.Kind {
 	case models.ActionDownload:
@@ -1233,12 +1404,17 @@ func (e *Engine) runTransferIO(
 				},
 			}, nil
 		}
-		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-			return transferOutcome{}, err
+		if parentRel != "." && parentRel != "" {
+			if err := mkdirAllUnderRoot(localDir, parentRel); err != nil {
+				return transferOutcome{}, err
+			}
 		}
 		// Guard against overwriting a file created or edited locally after the scan!
 		var conflictRec *models.ConflictRecord
 		if info, statErr := os.Lstat(localPath); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return transferOutcome{}, fmt.Errorf("refusing to overwrite symlink %q", relPath)
+			}
 			shouldPreserve := false
 			if action.LocalItem == nil {
 				// File did not exist at scan time, but appeared locally before download ran.
@@ -1261,14 +1437,15 @@ func (e *Engine) runTransferIO(
 				conflictRec = &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel}
 			}
 		}
-		if err := e.Remote.DownloadFile(ctx, *action.RemoteItem, localPath); err != nil {
+		dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
+		if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, localPath); err != nil {
 			return transferOutcome{}, err
 		}
 		if action.RemoteItem.Mtime > 0 {
 			mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
 			_ = os.Chtimes(localPath, mt, mt)
 		}
-		st, err := os.Stat(localPath)
+		st, err := os.Lstat(localPath)
 		if err != nil {
 			return transferOutcome{}, err
 		}
@@ -1286,9 +1463,12 @@ func (e *Engine) runTransferIO(
 		if action.LocalItem == nil {
 			return transferOutcome{}, fmt.Errorf("missing local item for upload %s", relPath)
 		}
-		stBefore, err := os.Stat(localPath)
+		stBefore, err := os.Lstat(localPath)
 		if err != nil {
 			return transferOutcome{}, err
+		}
+		if !stBefore.Mode().IsRegular() {
+			return transferOutcome{}, fmt.Errorf("refusing to upload non-regular file %q", relPath)
 		}
 		if maxBytes != nil && stBefore.Size() > *maxBytes {
 			return transferOutcome{
@@ -1314,8 +1494,19 @@ func (e *Engine) runTransferIO(
 		if action.RemoteItem == nil {
 			return transferOutcome{}, fmt.Errorf("missing remote item for conflict %s", relPath)
 		}
+		if action.RemoteItem.ItemType != models.ItemTypeFolder && maxBytes != nil && action.RemoteItem.Size > *maxBytes {
+			return transferOutcome{
+				skipped: &models.ItemNote{
+					RelPath: relPath,
+					Message: fmt.Sprintf("remote size %d exceeds max_file_size_mb", action.RemoteItem.Size),
+				},
+			}, nil
+		}
 		conflictRel := ""
-		if _, err := os.Lstat(localPath); err == nil {
+		if info, err := os.Lstat(localPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return transferOutcome{}, fmt.Errorf("refusing to move symlink %q during conflict", relPath)
+			}
 			conflictPath := MakeConflictPath(localPath)
 			if err := movePath(localPath, conflictPath); err != nil {
 				return transferOutcome{}, err
@@ -1327,26 +1518,29 @@ func (e *Engine) runTransferIO(
 
 		var rec state.SyncRecord
 		if action.RemoteItem.ItemType == models.ItemTypeFolder {
-			if err := os.MkdirAll(localPath, 0o755); err != nil {
+			if err := mkdirAllUnderRoot(localDir, relPath); err != nil {
 				return transferOutcome{}, err
 			}
-			st, err := os.Stat(localPath)
+			st, err := os.Lstat(localPath)
 			if err != nil {
 				return transferOutcome{}, err
 			}
 			rec = buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)
 		} else {
-			if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
-				return transferOutcome{}, err
+			if parentRel != "." && parentRel != "" {
+				if err := mkdirAllUnderRoot(localDir, parentRel); err != nil {
+					return transferOutcome{}, err
+				}
 			}
-			if err := e.Remote.DownloadFile(ctx, *action.RemoteItem, localPath); err != nil {
+			dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
+			if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, localPath); err != nil {
 				return transferOutcome{}, err
 			}
 			if action.RemoteItem.Mtime > 0 {
 				mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
 				_ = os.Chtimes(localPath, mt, mt)
 			}
-			st, err := os.Stat(localPath)
+			st, err := os.Lstat(localPath)
 			if err != nil {
 				return transferOutcome{}, err
 			}
@@ -1366,11 +1560,11 @@ func (e *Engine) runTransferIO(
 			return transferOutcome{}, fmt.Errorf("missing remote item for record_only %s", relPath)
 		}
 		var st os.FileInfo
-		if fi, err := os.Stat(localPath); err == nil {
+		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
 			st = fi
 		}
 		var shaPtr *string
-		if action.ItemType == models.ItemTypeFile && st != nil && !st.IsDir() {
+		if action.ItemType == models.ItemTypeFile && st != nil && st.Mode().IsRegular() {
 			if sha, err := ComputeSHA256(localPath); err == nil {
 				shaPtr = &sha
 			}
@@ -1412,17 +1606,23 @@ func (e *Engine) executeAction(
 	result *models.SyncResult,
 ) error {
 	relPath := action.RelPath
-	localPath := filepath.Join(localDir, filepath.FromSlash(relPath))
+	if action.Kind == models.ActionForgetBaseline {
+		return e.State.Delete(relPath)
+	}
+	localPath, err := safeResolveLocalPath(localDir, relPath)
+	if err != nil {
+		return err
+	}
 
 	switch action.Kind {
 	case models.ActionMkdirLocal:
 		if action.RemoteItem == nil {
 			return fmt.Errorf("missing remote item for mkdir_local %s", relPath)
 		}
-		if err := os.MkdirAll(localPath, 0o755); err != nil {
+		if err := mkdirAllUnderRoot(localDir, relPath); err != nil {
 			return err
 		}
-		st, err := os.Stat(localPath)
+		st, err := os.Lstat(localPath)
 		if err != nil {
 			return err
 		}
@@ -1438,7 +1638,7 @@ func (e *Engine) executeAction(
 			return err
 		}
 		var st os.FileInfo
-		if fi, err := os.Stat(localPath); err == nil {
+		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
 			st = fi
 		}
 		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, rem, st, nil)); err != nil {
@@ -1448,7 +1648,13 @@ func (e *Engine) executeAction(
 		return nil
 
 	case models.ActionDeleteLocal:
-		if info, err := os.Stat(localPath); err == nil {
+		if err := checkNoSymlinkComponents(localDir, relPath); err != nil {
+			return err
+		}
+		if info, err := os.Lstat(localPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to delete symlink %q", relPath)
+			}
 			if info.IsDir() {
 				entries, err := os.ReadDir(localPath)
 				if err != nil {
@@ -1525,9 +1731,6 @@ func (e *Engine) executeAction(
 		}
 		result.DeletedRemote = append(result.DeletedRemote, relPath)
 		return nil
-
-	case models.ActionForgetBaseline:
-		return e.State.Delete(relPath)
 
 	default:
 		out, err := e.runTransferIO(ctx, action, localDir, maxBytes)

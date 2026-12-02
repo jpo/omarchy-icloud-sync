@@ -28,13 +28,24 @@ func GetUnitPath() string {
 	return filepath.Join(GetUserUnitDir(), ServiceName)
 }
 
+func formatSystemdBinary(bin string) string {
+	// Escape systemd specifier '%' as '%%' and quote if whitespace or quotes are present.
+	escaped := strings.ReplaceAll(bin, "%", "%%")
+	escaped = strings.ReplaceAll(escaped, "\\", "\\\\")
+	if strings.ContainsAny(escaped, " \t\"'") {
+		escaped = strings.ReplaceAll(escaped, "\"", "\\\"")
+		return `"` + escaped + `"`
+	}
+	return escaped
+}
+
 // ResolveExecStart determines the best ExecStart command for the systemd user service.
 func ResolveExecStart() string {
 	if bin, err := exec.LookPath("icloud-sync"); err == nil {
-		return bin + " daemon"
+		return formatSystemdBinary(bin) + " daemon"
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		return exe + " daemon"
+		return formatSystemdBinary(exe) + " daemon"
 	}
 	return "icloud-sync daemon"
 }
@@ -45,6 +56,13 @@ func RenderUnitFile(execStart string) string {
 	if cmd == "" {
 		cmd = ResolveExecStart()
 	}
+	// Prevent unit-directive injection via embedded newlines/control characters.
+	cmd = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(cmd))
 	return fmt.Sprintf(`[Unit]
 Description=iCloud Drive Two-Way Sync Daemon
 After=network-online.target graphical-session.target
@@ -55,6 +73,9 @@ Type=simple
 ExecStart=%s
 Restart=on-failure
 RestartSec=30
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
 
 [Install]
 WantedBy=default.target

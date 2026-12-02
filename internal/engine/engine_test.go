@@ -887,3 +887,48 @@ func TestCancelStopsQueuedDeletes(t *testing.T) {
 		t.Fatal("both queued local deletes ran despite context cancellation")
 	}
 }
+
+func TestSecurityRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
+	tmp := t.TempDir()
+	outsideDir := filepath.Join(tmp, "outside")
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(outsideDir, 0o755)
+	_ = os.MkdirAll(localDir, 0o755)
+
+	// Plant a pre-existing symlink inside localDir pointing outside localDir.
+	if err := os.Symlink(outsideDir, filepath.Join(localDir, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	rem := newFakeRemote()
+	// 1. Direct path traversal entry
+	rem.addFile("../pwned.txt", []byte("evil"))
+	// 2. Entry targeting the symlinked directory inside localDir
+	rem.addFolder("escape_dir", 1, 16)
+	rem.addFile("escape_dir/injected.txt", []byte("evil-via-symlink"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatalf("RunSync returned fatal error: %v", err)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("expected security errors for traversal/symlink targets, got none: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "pwned.txt")); !os.IsNotExist(err) {
+		t.Fatal("path traversal wrote file outside localDir!")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "injected.txt")); !os.IsNotExist(err) {
+		t.Fatal("symlink escape wrote file outside localDir!")
+	}
+}

@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/models"
 )
 
@@ -106,12 +108,31 @@ type Store struct {
 	db     *sql.DB
 }
 
-// Open creates or opens a SQLite state database at dbPath.
+func buildSQLiteDSN(dbPath string) string {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		abs = filepath.Clean(dbPath)
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(abs),
+		RawQuery: "_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)",
+	}
+	return u.String()
+}
+
+// Open creates or opens a SQLite state database at dbPath with private permissions (0700 dir, 0600 db).
 func Open(dbPath string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+	if _, err := config.EnsurePrivateDir(filepath.Dir(dbPath)); err != nil {
 		return nil, err
 	}
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", dbPath)
+	// Pre-create with 0600 if absent so the database is never world-readable.
+	if f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+	}
+	_ = os.Chmod(dbPath, 0o600)
+
+	dsn := buildSQLiteDSN(dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -121,6 +142,9 @@ func Open(dbPath string) (*Store, error) {
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(dbPath+suffix, 0o600)
 	}
 	return &Store{DBPath: dbPath, db: db}, nil
 }

@@ -7,6 +7,11 @@ import (
 	"testing"
 )
 
+// AllowTestHTTPForSession enables loopback/HTTP test servers on a Session during unit tests only.
+func AllowTestHTTPForSession(s *Session) {
+	s.allowTestEndpoints = true
+}
+
 // NewTestDriveAdapter builds a DriveAdapter wired to an httptest.Server for unit testing.
 func NewTestDriveAdapter(t *testing.T, srv *httptest.Server, sessionDir string) *DriveAdapter {
 	t.Helper()
@@ -14,7 +19,11 @@ func NewTestDriveAdapter(t *testing.T, srv *httptest.Server, sessionDir string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.session.httpClient = srv.Client()
+	client.session.allowTestEndpoints = true
+	client.session.httpClient = &http.Client{
+		Transport:     srv.Client().Transport,
+		CheckRedirect: client.session.checkRedirect,
+	}
 	client.session.noRedirHTTP = &http.Client{
 		Transport: srv.Client().Transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
