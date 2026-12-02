@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+
+# Packaging / build
+build/
+dist/
+wheels/
+*.egg-info/
+*.egg
+
+# Tooling & test caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local state, databases, sessions, and secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.lock
+!uv.lock
+*.session
+*.cookiejar
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
