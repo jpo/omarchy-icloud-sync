@@ -41,8 +41,11 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_CONNECT_TIMEOUT = 15.0
 DEFAULT_READ_TIMEOUT = 60.0
+DEFAULT_BATCH_READ_TIMEOUT = 25.0
+DEFAULT_BATCH_MAX_CHILDREN = 300
 
 ScanProgressCallback = Callable[[int, int, str], None]
+StatusCallback = Callable[[str], None]
 
 
 def enforce_session_timeout(
@@ -350,7 +353,8 @@ class PyiCloudDriveAdapter:
         api: PyiCloudService,
         *,
         scan_workers: int = 4,
-        scan_batch_size: int = 25,
+        scan_batch_size: int = 12,
+        batch_max_children: int = DEFAULT_BATCH_MAX_CHILDREN,
     ) -> None:
         if api.requires_2fa or api.requires_2sa:
             raise AuthRequiredError(
@@ -360,6 +364,7 @@ class PyiCloudDriveAdapter:
         self.api = api
         self.scan_workers = max(1, scan_workers)
         self.scan_batch_size = max(1, scan_batch_size)
+        self.batch_max_children = max(1, batch_max_children)
         self._drive_service: Any | None = None
         self._node_cache: dict[str, DriveNode] = {}
         self._cache_lock = threading.Lock()
@@ -426,25 +431,83 @@ class PyiCloudDriveAdapter:
         items.sort(key=lambda i: (i.item_type != "folder", i.rel_path.lower()))
         return items
 
-    def list_tree(
+    def list_root_entries(self, path_filter: PathFilter) -> dict[str, RemoteItem]:
+        """Fetch only the direct top-level items in iCloud Drive (1 API call)."""
+        with self._cache_lock:
+            self._node_cache.clear()
+        root = self._get_root(refresh=True)
+        drive = self._drive
+        raw_items = root.data.get("items")
+        if not isinstance(raw_items, list):
+            children = _with_retry(lambda: root.get_children(force=True))
+            raw_items = [c.data for c in children]
+
+        out: dict[str, RemoteItem] = {}
+        for item_data in raw_items:
+            child = DriveNode(drive, item_data)
+            if child.type in ("trash", "unknown"):
+                continue
+            name = child.name
+            if not name or "/" in name:
+                continue
+            is_folder = child.type in ("folder", "app_library")
+            if not path_filter.should_sync(name, is_dir=is_folder):
+                continue
+            self._set_cached_node(name, child)
+            out[name] = _node_to_remote_item(name, child)
+        return out
+
+    def list_direct_children(
         self,
+        rel_path: str,
+        path_filter: PathFilter,
+    ) -> dict[str, RemoteItem]:
+        """Fetch direct children of a single remote folder (1 API call)."""
+        norm = rel_path.strip("/")
+        node = self._get_cached_node(norm) or self._resolve_node(norm, refresh_root=False)
+        if node is None:
+            return {}
+        children = _with_retry(lambda: node.get_children(force=True))
+        out: dict[str, RemoteItem] = {}
+        for child in children:
+            if child.type in ("trash", "unknown"):
+                continue
+            name = child.name
+            if not name or "/" in name:
+                continue
+            child_rel = f"{norm}/{name}" if norm else name
+            is_folder = child.type in ("folder", "app_library")
+            if not path_filter.should_sync(child_rel, is_dir=is_folder):
+                continue
+            self._set_cached_node(child_rel, child)
+            out[child_rel] = _node_to_remote_item(child_rel, child)
+        return out
+
+    def list_subtree(
+        self,
+        root_rel_path: str,
         path_filter: PathFilter,
         *,
         on_progress: ScanProgressCallback | None = None,
+        on_status: StatusCallback | None = None,
         folder_cache: dict[str, FolderFingerprint] | None = None,
         cached_baseline: dict[str, SyncRecord] | None = None,
     ) -> dict[str, RemoteItem]:
-        """Traverse iCloud Drive using batched + concurrent BFS with empty & incremental skips."""
-        with self._cache_lock:
-            self._node_cache.clear()
-        self.last_scan_skipped_folders = 0
-        self.last_scan_empty_folders = 0
+        """Scan a single remote folder subtree (including the root folder itself)."""
+        norm = root_rel_path.strip("/")
+        node = self._get_cached_node(norm) or self._resolve_node(norm, refresh_root=False)
+        if node is None:
+            return {}
 
-        root = self._get_root(refresh=True)
-        items: dict[str, RemoteItem] = {}
-        seen_drivewsids: set[str] = set()
-        pending: deque[tuple[str, DriveNode]] = deque()
-        folders_scanned = 0
+        root_item = _node_to_remote_item(norm, node)
+        items: dict[str, RemoteItem] = {norm: root_item}
+        self._set_cached_node(norm, node)
+
+        if root_item.item_type != "folder":
+            return items
+        if root_item.direct_children_count == 0:
+            self.last_scan_empty_folders += 1
+            return items
 
         use_fast_cache = bool(folder_cache and cached_baseline)
         baseline_children = (
@@ -452,88 +515,217 @@ class PyiCloudDriveAdapter:
             if use_fast_cache and cached_baseline is not None
             else {}
         )
+        if (
+            use_fast_cache
+            and folder_cache is not None
+            and norm in folder_cache
+            and _folder_fingerprint_matches(root_item, folder_cache[norm])
+        ):
+            self.last_scan_skipped_folders += 1
+            self._hydrate_cached_subtree(norm, baseline_children, path_filter, items)
+            if on_progress is not None:
+                on_progress(1, len(items), norm)
+            return items
 
-        root_id = str(root.data.get("drivewsid") or "")
-        if root_id:
-            seen_drivewsids.add(root_id)
+        return self._bfs_scan(
+            initial_pending=[(norm, node)],
+            items=items,
+            path_filter=path_filter,
+            on_progress=on_progress,
+            on_status=on_status,
+            folder_cache=folder_cache,
+            baseline_children=baseline_children,
+            use_fast_cache=use_fast_cache,
+        )
 
-        drive = self._drive
+    def list_tree(
+        self,
+        path_filter: PathFilter,
+        *,
+        on_progress: ScanProgressCallback | None = None,
+        on_status: StatusCallback | None = None,
+        folder_cache: dict[str, FolderFingerprint] | None = None,
+        cached_baseline: dict[str, SyncRecord] | None = None,
+    ) -> dict[str, RemoteItem]:
+        """Traverse iCloud Drive using weight-aware batched BFS with empty & incremental skips."""
+        with self._cache_lock:
+            self._node_cache.clear()
+        self.last_scan_skipped_folders = 0
+        self.last_scan_empty_folders = 0
 
-        def _hydrate_cached_subtree(folder_rel: str) -> None:
-            queue = deque([folder_rel])
-            while queue:
-                parent_rel = queue.popleft()
-                for rec in baseline_children.get(parent_rel, ()):
-                    is_dir = rec.item_type == "folder"
-                    if not path_filter.should_sync(rec.rel_path, is_dir=is_dir):
-                        continue
-                    items[rec.rel_path] = RemoteItem(
-                        rel_path=rec.rel_path,
-                        item_type=rec.item_type,
-                        remote_id=rec.remote_id or "",
-                        drivewsid=rec.remote_drivewsid or "",
-                        etag=rec.remote_etag,
-                        size=rec.remote_size or 0,
-                        mtime=rec.remote_mtime or 0.0,
-                    )
-                    if is_dir:
-                        queue.append(rec.rel_path)
+        root = self._get_root(refresh=True)
+        items: dict[str, RemoteItem] = {}
+        use_fast_cache = bool(folder_cache and cached_baseline)
+        baseline_children = (
+            _build_baseline_children_index(cached_baseline)
+            if use_fast_cache and cached_baseline is not None
+            else {}
+        )
 
-        def _process_children(prefix: str, raw_children: list[dict[str, Any]]) -> None:
-            for item_data in raw_children:
-                child = DriveNode(drive, item_data)
-                if child.type in ("trash", "unknown"):
-                    continue
-                name = child.name
-                if not name or "/" in name:
-                    LOGGER.warning("Skipping remote item with unsafe name: %r", name)
-                    continue
-
-                rel_path = f"{prefix}/{name}" if prefix else name
-                is_folder = child.type in ("folder", "app_library")
-                if not path_filter.should_sync(rel_path, is_dir=is_folder):
-                    continue
-
-                remote_item = _node_to_remote_item(rel_path, child)
-                with self._cache_lock:
-                    self._node_cache[rel_path] = child
-                items[rel_path] = remote_item
-                if is_folder:
-                    # Skip HTTP call entirely for empty folders
-                    if remote_item.direct_children_count == 0:
-                        self.last_scan_empty_folders += 1
-                        continue
-                    # Fast incremental scan: skip unchanged subtrees using cached fingerprint
-                    if (
-                        use_fast_cache
-                        and folder_cache is not None
-                        and rel_path in folder_cache
-                        and _folder_fingerprint_matches(remote_item, folder_cache[rel_path])
-                    ):
-                        self.last_scan_skipped_folders += 1
-                        _hydrate_cached_subtree(rel_path)
-                        continue
-                    child_id = str(child.data.get("drivewsid") or "")
-                    if child_id and child_id in seen_drivewsids:
-                        continue
-                    if child_id:
-                        seen_drivewsids.add(child_id)
-                    pending.append((rel_path, child))
-
-        # Root already contains its direct items from refresh_root()
-        folders_scanned += 1
-        if on_progress is not None:
-            on_progress(folders_scanned, len(items), "/")
+        initial_pending: list[tuple[str, DriveNode]] = []
         root_items = root.data.get("items")
         if isinstance(root_items, list):
-            _process_children("", list(root_items))
-        else:
-            pending.append(("", root))
-
-        if not pending:
             if on_progress is not None:
-                on_progress(folders_scanned, len(items), "/")
-            return items
+                on_progress(1, 0, "/")
+            seen: set[str] = set()
+            root_id = str(root.data.get("drivewsid") or "")
+            if root_id:
+                seen.add(root_id)
+            self._ingest_raw_children(
+                prefix="",
+                raw_children=list(root_items),
+                path_filter=path_filter,
+                items=items,
+                pending=initial_pending,
+                seen_drivewsids=seen,
+                folder_cache=folder_cache,
+                baseline_children=baseline_children,
+                use_fast_cache=use_fast_cache,
+            )
+            if not initial_pending:
+                if on_progress is not None:
+                    on_progress(1, len(items), "/")
+                return items
+            return self._bfs_scan(
+                initial_pending=initial_pending,
+                items=items,
+                path_filter=path_filter,
+                on_progress=on_progress,
+                on_status=on_status,
+                folder_cache=folder_cache,
+                baseline_children=baseline_children,
+                use_fast_cache=use_fast_cache,
+                initial_folders_scanned=1,
+                seen_drivewsids=seen,
+            )
+
+        return self._bfs_scan(
+            initial_pending=[("", root)],
+            items=items,
+            path_filter=path_filter,
+            on_progress=on_progress,
+            on_status=on_status,
+            folder_cache=folder_cache,
+            baseline_children=baseline_children,
+            use_fast_cache=use_fast_cache,
+        )
+
+    def _hydrate_cached_subtree(
+        self,
+        folder_rel: str,
+        baseline_children: dict[str, list[SyncRecord]],
+        path_filter: PathFilter,
+        items: dict[str, RemoteItem],
+    ) -> None:
+        queue = deque([folder_rel])
+        while queue:
+            parent_rel = queue.popleft()
+            for rec in baseline_children.get(parent_rel, ()):
+                is_dir = rec.item_type == "folder"
+                if not path_filter.should_sync(rec.rel_path, is_dir=is_dir):
+                    continue
+                items[rec.rel_path] = RemoteItem(
+                    rel_path=rec.rel_path,
+                    item_type=rec.item_type,
+                    remote_id=rec.remote_id or "",
+                    drivewsid=rec.remote_drivewsid or "",
+                    etag=rec.remote_etag,
+                    size=rec.remote_size or 0,
+                    mtime=rec.remote_mtime or 0.0,
+                )
+                if is_dir:
+                    queue.append(rec.rel_path)
+
+    def _ingest_raw_children(
+        self,
+        *,
+        prefix: str,
+        raw_children: list[dict[str, Any]],
+        path_filter: PathFilter,
+        items: dict[str, RemoteItem],
+        pending: list[tuple[str, DriveNode]] | deque[tuple[str, DriveNode]],
+        seen_drivewsids: set[str],
+        folder_cache: dict[str, FolderFingerprint] | None,
+        baseline_children: dict[str, list[SyncRecord]],
+        use_fast_cache: bool,
+    ) -> None:
+        drive = self._drive
+        for item_data in raw_children:
+            child = DriveNode(drive, item_data)
+            if child.type in ("trash", "unknown"):
+                continue
+            name = child.name
+            if not name or "/" in name:
+                LOGGER.warning("Skipping remote item with unsafe name: %r", name)
+                continue
+
+            rel_path = f"{prefix}/{name}" if prefix else name
+            is_folder = child.type in ("folder", "app_library")
+            if not path_filter.should_sync(rel_path, is_dir=is_folder):
+                continue
+
+            remote_item = _node_to_remote_item(rel_path, child)
+            self._set_cached_node(rel_path, child)
+            items[rel_path] = remote_item
+            if is_folder:
+                if remote_item.direct_children_count == 0:
+                    self.last_scan_empty_folders += 1
+                    continue
+                if (
+                    use_fast_cache
+                    and folder_cache is not None
+                    and rel_path in folder_cache
+                    and _folder_fingerprint_matches(remote_item, folder_cache[rel_path])
+                ):
+                    self.last_scan_skipped_folders += 1
+                    self._hydrate_cached_subtree(rel_path, baseline_children, path_filter, items)
+                    continue
+                child_id = str(child.data.get("drivewsid") or "")
+                if child_id and child_id in seen_drivewsids:
+                    continue
+                if child_id:
+                    seen_drivewsids.add(child_id)
+                pending.append((rel_path, child))
+
+    def _pop_weighted_batch(
+        self, pending: deque[tuple[str, DriveNode]]
+    ) -> list[tuple[str, DriveNode]]:
+        """Pack folders up to scan_batch_size AND batch_max_children to avoid slow responses."""
+        batch: list[tuple[str, DriveNode]] = []
+        total_children = 0
+        while pending and len(batch) < self.scan_batch_size:
+            rel, node = pending[0]
+            weight = _opt_int(node.data.get("directChildrenCount")) or 10
+            if batch and (total_children + weight) > self.batch_max_children:
+                break
+            pending.popleft()
+            batch.append((rel, node))
+            total_children += weight
+        return batch
+
+    def _bfs_scan(
+        self,
+        *,
+        initial_pending: list[tuple[str, DriveNode]],
+        items: dict[str, RemoteItem],
+        path_filter: PathFilter,
+        on_progress: ScanProgressCallback | None,
+        on_status: StatusCallback | None,
+        folder_cache: dict[str, FolderFingerprint] | None,
+        baseline_children: dict[str, list[SyncRecord]],
+        use_fast_cache: bool,
+        initial_folders_scanned: int = 0,
+        seen_drivewsids: set[str] | None = None,
+    ) -> dict[str, RemoteItem]:
+        seen = seen_drivewsids if seen_drivewsids is not None else set()
+        pending: deque[tuple[str, DriveNode]] = deque()
+        for rel, node in initial_pending:
+            wsid = str(node.data.get("drivewsid") or "")
+            if wsid:
+                seen.add(wsid)
+            pending.append((rel, node))
+
+        folders_scanned = initial_folders_scanned
 
         with ThreadPoolExecutor(max_workers=self.scan_workers) as pool:
             in_flight: dict[
@@ -543,10 +735,8 @@ class PyiCloudDriveAdapter:
 
             while pending or in_flight:
                 while pending and len(in_flight) < self.scan_workers:
-                    batch: list[tuple[str, DriveNode]] = []
-                    while pending and len(batch) < self.scan_batch_size:
-                        batch.append(pending.popleft())
-                    future = pool.submit(self._fetch_folders_batch, batch)
+                    batch = self._pop_weighted_batch(pending)
+                    future = pool.submit(self._fetch_folders_batch, batch, on_status)
                     in_flight[future] = batch
 
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
@@ -564,7 +754,17 @@ class PyiCloudDriveAdapter:
                         if not isinstance(raw_items, list):
                             continue
                         folder_node.data = {**folder_node.data, **node_data}
-                        _process_children(prefix, list(raw_items))
+                        self._ingest_raw_children(
+                            prefix=prefix,
+                            raw_children=list(raw_items),
+                            path_filter=path_filter,
+                            items=items,
+                            pending=pending,
+                            seen_drivewsids=seen,
+                            folder_cache=folder_cache,
+                            baseline_children=baseline_children,
+                            use_fast_cache=use_fast_cache,
+                        )
                     if on_progress is not None:
                         on_progress(folders_scanned, len(items), last_path)
 
@@ -573,8 +773,9 @@ class PyiCloudDriveAdapter:
     def _fetch_folders_batch(
         self,
         batch: list[tuple[str, DriveNode]],
+        on_status: StatusCallback | None = None,
     ) -> list[tuple[str, DriveNode, dict[str, Any] | None]]:
-        """Fetch folder inventories for a batch in one /retrieveItemDetailsInFolders call."""
+        """Fetch folder inventories in one call, splitting fast on slow or failed batches."""
         drive = self._drive
         payload: list[dict[str, Any]] = []
         for _, node in batch:
@@ -586,12 +787,20 @@ class PyiCloudDriveAdapter:
                 entry["shareID"] = node.data["shareID"]
             payload.append(entry)
 
+        is_multi = len(batch) > 1
+        req_timeout = (
+            (DEFAULT_CONNECT_TIMEOUT, DEFAULT_BATCH_READ_TIMEOUT)
+            if is_multi
+            else (DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
+        )
+
         def _batch_op() -> list[dict[str, Any]]:
             response = drive.session.post(
                 drive.service_root + "/retrieveItemDetailsInFolders",
                 params=drive.params,
                 json=payload,
                 allow_redirects=False,
+                timeout=req_timeout,
             )
             drive._raise_if_error(response)
             body = response.json()
@@ -600,19 +809,22 @@ class PyiCloudDriveAdapter:
             return body
 
         try:
-            raw_results = _with_retry(_batch_op)
+            # Fail fast on multi-folder batches (1 attempt -> split in half), retry single folders
+            raw_results = _with_retry(_batch_op, max_attempts=1 if is_multi else 3)
         except AuthRequiredError:
             raise
         except Exception as exc:
-            if len(batch) == 1:
+            if not is_multi:
                 LOGGER.warning("Failed to fetch folder %s: %s", batch[0][0], exc)
                 return [(batch[0][0], batch[0][1], None)]
-            LOGGER.warning(
-                "Batch folder fetch (%d folders) failed (%s); falling back to single requests",
-                len(batch),
-                exc,
-            )
-            return self._fetch_folders_individually(batch)
+            mid = len(batch) // 2
+            msg = f"Splitting slow/failed batch ({len(batch)} -> {mid}+{len(batch) - mid}): {exc}"
+            LOGGER.warning(msg)
+            if on_status is not None:
+                on_status(msg)
+            left = self._fetch_folders_batch(batch[:mid], on_status)
+            right = self._fetch_folders_batch(batch[mid:], on_status)
+            return left + right
 
         by_id: dict[str, dict[str, Any]] = {
             str(entry["drivewsid"]): entry
@@ -628,26 +840,6 @@ class PyiCloudDriveAdapter:
                 node_data = raw_results[idx]
             matched.append((prefix, node, node_data))
         return matched
-
-    def _fetch_folders_individually(
-        self,
-        batch: list[tuple[str, DriveNode]],
-    ) -> list[tuple[str, DriveNode, dict[str, Any] | None]]:
-        """Fallback path fetching each folder in a failed batch individually."""
-        drive = self._drive
-        results: list[tuple[str, DriveNode, dict[str, Any] | None]] = []
-        for prefix, node in batch:
-            try:
-                data = _with_retry(
-                    lambda n=node: drive.get_node_data(n.data["drivewsid"], n.data.get("shareID"))
-                )
-                results.append((prefix, node, data))
-            except AuthRequiredError:
-                raise
-            except Exception as exc:
-                LOGGER.warning("Skipping remote folder %s after error: %s", prefix, exc)
-                results.append((prefix, node, None))
-        return results
 
     def _get_cached_node(self, rel_path: str) -> DriveNode | None:
         with self._cache_lock:

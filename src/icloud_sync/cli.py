@@ -546,6 +546,7 @@ def sync(
                     )
                     transfer_task: TaskID | None = None
                     adapter: PyiCloudDriveAdapter | None = None
+                    current_subtree_label = ""
 
                     def _on_phase(phase: str) -> None:
                         if scan_task is None:
@@ -553,24 +554,81 @@ def sync(
                         labels = {
                             "scan_local": "Scanning local directory...",
                             "scan_remote": (
-                                "Scanning iCloud Drive (full)..."
+                                "Inspecting iCloud Drive root (full)..."
                                 if full
-                                else "Scanning iCloud Drive..."
+                                else "Inspecting iCloud Drive root..."
                             ),
                             "plan": "Computing 3-way sync plan...",
                         }
                         if phase in labels:
                             progress_bar.update(scan_task, description=labels[phase])
 
+                    def _on_status(msg: str) -> None:
+                        progress_bar.console.print(f"[dim]{msg}[/dim]")
+
+                    def _on_subtree_start(
+                        idx: int, total_units: int, unit_rel: str, est_files: int | None
+                    ) -> None:
+                        nonlocal scan_task, transfer_task, current_subtree_label
+                        if transfer_task is not None:
+                            progress_bar.remove_task(transfer_task)
+                            transfer_task = None
+                        hint = f" (~{est_files:,} files)" if est_files is not None else ""
+                        current_subtree_label = f"[{idx}/{total_units}] {unit_rel}"
+                        desc = f"Scanning {current_subtree_label}{hint}..."
+                        if scan_task is None:
+                            scan_task = progress_bar.add_task(desc, total=None)
+                        else:
+                            progress_bar.update(scan_task, description=desc)
+
+                    def _on_subtree_done(
+                        idx: int, total_units: int, unit_rel: str, unit_res: object
+                    ) -> None:
+                        nonlocal transfer_task
+                        from icloud_sync.models import SyncResult
+
+                        if transfer_task is not None:
+                            progress_bar.remove_task(transfer_task)
+                            transfer_task = None
+                        if not isinstance(unit_res, SyncResult):
+                            return
+                        if dry_run:
+                            if unit_res.actions_planned:
+                                progress_bar.console.print(
+                                    f"[cyan][{idx}/{total_units}] {unit_rel}[/cyan]: "
+                                    f"{len(unit_res.actions_planned)} action(s) planned"
+                                )
+                            return
+                        if unit_res.has_changes or unit_res.errors:
+                            parts: list[str] = []
+                            if unit_res.downloaded:
+                                parts.append(f"↓{len(unit_res.downloaded)}")
+                            if unit_res.uploaded:
+                                parts.append(f"↑{len(unit_res.uploaded)}")
+                            if unit_res.mkdir_local or unit_res.mkdir_remote:
+                                n_dirs = len(unit_res.mkdir_local) + len(unit_res.mkdir_remote)
+                                parts.append(f"+{n_dirs} dirs")
+                            if unit_res.deleted_local or unit_res.deleted_remote:
+                                parts.append(
+                                    f"-{len(unit_res.deleted_local) + len(unit_res.deleted_remote)}"
+                                )
+                            if unit_res.conflicts:
+                                parts.append(f"!{len(unit_res.conflicts)} conflicts")
+                            if unit_res.errors:
+                                parts.append(f"[red]{len(unit_res.errors)} errors[/red]")
+                            progress_bar.console.print(
+                                f"[green]✓[/green] [{idx}/{total_units}] {unit_rel} "
+                                f"({' '.join(parts)})"
+                            )
+
                     def _on_scan_remote(folders: int, items: int, current_path: str) -> None:
                         if scan_task is None:
                             return
-                        short = _truncate_path(current_path, 45)
+                        short = _truncate_path(current_path, 42)
+                        prefix = f"{current_subtree_label}: " if current_subtree_label else ""
                         progress_bar.update(
                             scan_task,
-                            description=(
-                                f"Scanning iCloud Drive: {folders} folders, {items} items ({short})"
-                            ),
+                            description=f"Scanning {prefix}{folders} dirs, {items} items ({short})",
                         )
 
                     def _on_plan_ready(
@@ -598,15 +656,19 @@ def sync(
                                 "Syncing changes...", total=len(actions)
                             )
 
-                    def _on_action_start(_idx: int, _total: int, action: SyncAction) -> None:
+                    def _on_action_start(_idx: int, total: int, action: SyncAction) -> None:
+                        nonlocal scan_task, transfer_task
+                        if scan_task is not None:
+                            progress_bar.remove_task(scan_task)
+                            scan_task = None
                         if transfer_task is None:
-                            return
+                            transfer_task = progress_bar.add_task("Syncing...", total=total)
                         size_hint = ""
                         if action.remote_item and action.remote_item.size > 0:
                             size_hint = f" ({_format_size(action.remote_item.size)})"
                         elif action.local_item and action.local_item.size > 0:
                             size_hint = f" ({_format_size(action.local_item.size)})"
-                        short = _truncate_path(action.rel_path, 48)
+                        short = _truncate_path(action.rel_path, 46)
                         progress_bar.update(
                             transfer_task,
                             description=f"{action.kind.value}: {short}{size_hint}",
@@ -630,9 +692,12 @@ def sync(
                         progress=SyncProgress(
                             on_phase=_on_phase,
                             on_scan_remote=_on_scan_remote,
+                            on_status=_on_status,
                             on_plan_ready=_on_plan_ready,
                             on_action_start=_on_action_start,
                             on_action_done=_on_action_done,
+                            on_subtree_start=_on_subtree_start,
+                            on_subtree_done=_on_subtree_done,
                         ),
                     )
     except SyncLockedError as exc:

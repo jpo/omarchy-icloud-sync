@@ -35,6 +35,9 @@ LOGGER = logging.getLogger(__name__)
 
 
 ScanProgressCallback = Callable[[int, int, str], None]
+StatusCallback = Callable[[str], None]
+
+EXPAND_SUBTREE_THRESHOLD = 500
 
 
 @dataclass(slots=True)
@@ -43,9 +46,12 @@ class SyncProgress:
 
     on_phase: Callable[[str], None] | None = None
     on_scan_remote: ScanProgressCallback | None = None
+    on_status: StatusCallback | None = None
     on_plan_ready: Callable[[int, int, list[SyncAction]], None] | None = None
     on_action_start: Callable[[int, int, SyncAction], None] | None = None
     on_action_done: Callable[[int, int, SyncAction, str | None], None] | None = None
+    on_subtree_start: Callable[[int, int, str, int | None], None] | None = None
+    on_subtree_done: Callable[[int, int, str, SyncResult], None] | None = None
 
 
 class RemoteDriveBackend(Protocol):
@@ -291,6 +297,20 @@ class SyncEngine:
             progress.on_phase("scan_local")
         local_items = scan_local_tree(local_dir, path_filter)
 
+        # Use streaming smallest-first per-subtree sync when supported by the backend
+        if hasattr(self.remote, "list_root_entries") and hasattr(self.remote, "list_subtree"):
+            return self._run_streaming_sync(
+                started_at=started_at,
+                local_dir=local_dir,
+                path_filter=path_filter,
+                baseline=baseline,
+                local_items=local_items,
+                folder_cache=folder_cache,
+                dry_run=dry_run,
+                full_scan=full_scan,
+                progress=progress,
+            )
+
         if progress and progress.on_phase:
             progress.on_phase("scan_remote")
         remote_items = self.remote.list_tree(
@@ -317,6 +337,272 @@ class SyncEngine:
         if dry_run:
             return result
 
+        self._execute_plan(actions, local_dir, result, progress=progress)
+
+        # Update folder fingerprint cache for fast subsequent scans
+        self._update_folder_cache(remote_items, result, full_scan=(full_scan or not folder_cache))
+        self._record_run_summary(started_at, result)
+        return result
+
+    def _run_streaming_sync(
+        self,
+        *,
+        started_at: float,
+        local_dir: Path,
+        path_filter: PathFilter,
+        baseline: dict[str, SyncRecord],
+        local_items: dict[str, LocalItem],
+        folder_cache: dict[str, FolderFingerprint],
+        dry_run: bool,
+        full_scan: bool,
+        progress: SyncProgress | None,
+    ) -> SyncResult:
+        """Sync smallest folders first, executing & checkpointing each subtree immediately."""
+        if progress and progress.on_phase:
+            progress.on_phase("scan_remote")
+
+        remote: object = self.remote
+        root_remote: dict[str, RemoteItem] = remote.list_root_entries(path_filter)  # type: ignore[attr-defined]
+        result = SyncResult(dry_run=dry_run)
+        all_remote_folders: set[str] = set()
+        expanded_parents: dict[str, RemoteItem] = {}
+
+        # 1. Sync root-level files immediately
+        root_files_base = {
+            k: v for k, v in baseline.items() if "/" not in k and v.item_type == "file"
+        }
+        root_files_local = {
+            k: v for k, v in local_items.items() if "/" not in k and v.item_type == "file"
+        }
+        root_files_remote = {
+            k: v for k, v in root_remote.items() if "/" not in k and v.item_type == "file"
+        }
+        if root_files_base or root_files_local or root_files_remote:
+            root_actions = plan_sync(
+                root_files_base,
+                root_files_local,
+                root_files_remote,
+                conflict_policy=self.config.conflict_policy,
+                delete_policy=self.config.delete_policy,
+                hash_fn=lambda item: compute_sha256(item.abs_path),
+            )
+            result.actions_planned.extend(root_actions)
+            if not dry_run and root_actions:
+                self._execute_plan(root_actions, local_dir, result, progress=progress)
+
+        # 2. Collect top-level folders, expanding huge folders (>= 500 files) by 1 level
+        top_folders: set[str] = set()
+        for k, rec in baseline.items():
+            if "/" not in k and rec.item_type == "folder":
+                top_folders.add(k)
+        for k, loc in local_items.items():
+            if "/" not in k and loc.item_type == "folder":
+                top_folders.add(k)
+        for k, rem in root_remote.items():
+            if "/" not in k and rem.item_type == "folder":
+                top_folders.add(k)
+                all_remote_folders.add(k)
+
+        # Units: (rel_path, estimated_files, estimated_bytes, remote_item_or_none)
+        units: list[tuple[str, int, int, RemoteItem | None]] = []
+
+        for folder_name in sorted(top_folders):
+            rem = root_remote.get(folder_name)
+            est_files = rem.file_count if (rem and rem.file_count is not None) else 0
+            cached_fp = folder_cache.get(folder_name)
+            is_unchanged_cached = bool(
+                rem
+                and cached_fp
+                and rem.drivewsid == cached_fp.drivewsid
+                and rem.etag is not None
+                and rem.etag == cached_fp.etag
+                and rem.direct_children_count is not None
+                and rem.direct_children_count == cached_fp.direct_children_count
+                and rem.file_count is not None
+                and rem.file_count == cached_fp.file_count
+                and rem.asset_quota is not None
+                and rem.asset_quota == cached_fp.asset_quota
+            )
+
+            can_expand = (
+                rem is not None
+                and est_files >= EXPAND_SUBTREE_THRESHOLD
+                and not is_unchanged_cached
+                and hasattr(remote, "list_direct_children")
+            )
+            if can_expand and rem is not None:
+                # Ensure parent folder itself exists locally/baseline before child subtrees run
+                expanded_parents[folder_name] = rem
+                parent_actions = plan_sync(
+                    {folder_name: baseline[folder_name]} if folder_name in baseline else {},
+                    {folder_name: local_items[folder_name]} if folder_name in local_items else {},
+                    {folder_name: rem},
+                    conflict_policy=self.config.conflict_policy,
+                    delete_policy=self.config.delete_policy,
+                )
+                result.actions_planned.extend(parent_actions)
+                if not dry_run and parent_actions:
+                    self._execute_plan(parent_actions, local_dir, result, progress=progress)
+
+                direct_children: dict[str, RemoteItem] = remote.list_direct_children(  # type: ignore[attr-defined]
+                    folder_name, path_filter
+                )
+
+                # Sync direct files inside the expanded parent folder right away
+                prefix = f"{folder_name}/"
+                dir_files_base = {
+                    k: v
+                    for k, v in baseline.items()
+                    if k.startswith(prefix)
+                    and "/" not in k[len(prefix) :]
+                    and v.item_type == "file"
+                }
+                dir_files_local = {
+                    k: v
+                    for k, v in local_items.items()
+                    if k.startswith(prefix)
+                    and "/" not in k[len(prefix) :]
+                    and v.item_type == "file"
+                }
+                dir_files_remote = {
+                    k: v for k, v in direct_children.items() if v.item_type == "file"
+                }
+                if dir_files_base or dir_files_local or dir_files_remote:
+                    df_actions = plan_sync(
+                        dir_files_base,
+                        dir_files_local,
+                        dir_files_remote,
+                        conflict_policy=self.config.conflict_policy,
+                        delete_policy=self.config.delete_policy,
+                        hash_fn=lambda item: compute_sha256(item.abs_path),
+                    )
+                    result.actions_planned.extend(df_actions)
+                    if not dry_run and df_actions:
+                        self._execute_plan(df_actions, local_dir, result, progress=progress)
+
+                # Collect direct child folders as independent smallest-first units
+                child_folders: set[str] = {
+                    k for k, v in direct_children.items() if v.item_type == "folder"
+                }
+                for k, rec in baseline.items():
+                    if (
+                        k.startswith(prefix)
+                        and "/" not in k[len(prefix) :]
+                        and rec.item_type == "folder"
+                    ):
+                        child_folders.add(k)
+                for k, loc in local_items.items():
+                    if (
+                        k.startswith(prefix)
+                        and "/" not in k[len(prefix) :]
+                        and loc.item_type == "folder"
+                    ):
+                        child_folders.add(k)
+
+                for child_rel in sorted(child_folders):
+                    crem = direct_children.get(child_rel)
+                    if crem is not None:
+                        all_remote_folders.add(child_rel)
+                    c_files = crem.file_count if (crem and crem.file_count is not None) else 0
+                    c_bytes = (crem.asset_quota or 0) if crem else 0
+                    units.append((child_rel, c_files, c_bytes, crem))
+            else:
+                est_bytes = (rem.asset_quota or 0) if rem else 0
+                units.append((folder_name, est_files, est_bytes, rem))
+
+        # Sort smallest-first so small folders sync & checkpoint within seconds
+        units.sort(key=lambda u: (u[1], u[2], u[0].lower()))
+        total_units = len(units)
+
+        for unit_idx, (unit_rel, est_files, _est_bytes, unit_remote_root) in enumerate(
+            units, start=1
+        ):
+            if progress and progress.on_subtree_start:
+                progress.on_subtree_start(
+                    unit_idx,
+                    total_units,
+                    unit_rel,
+                    est_files
+                    if (unit_remote_root and unit_remote_root.file_count is not None)
+                    else None,
+                )
+
+            prefix = f"{unit_rel}/"
+            sub_base = {k: v for k, v in baseline.items() if k == unit_rel or k.startswith(prefix)}
+            sub_local = {
+                k: v for k, v in local_items.items() if k == unit_rel or k.startswith(prefix)
+            }
+            if unit_remote_root is not None:
+                sub_remote: dict[str, RemoteItem] = remote.list_subtree(  # type: ignore[attr-defined]
+                    unit_rel,
+                    path_filter,
+                    on_progress=progress.on_scan_remote if progress else None,
+                    on_status=progress.on_status if progress else None,
+                    folder_cache=folder_cache if folder_cache else None,
+                    cached_baseline=sub_base if folder_cache else None,
+                )
+            else:
+                sub_remote = {}
+
+            for k, item in sub_remote.items():
+                if item.item_type == "folder":
+                    all_remote_folders.add(k)
+
+            sub_actions = plan_sync(
+                sub_base,
+                sub_local,
+                sub_remote,
+                conflict_policy=self.config.conflict_policy,
+                delete_policy=self.config.delete_policy,
+                hash_fn=lambda item: compute_sha256(item.abs_path),
+            )
+            result.actions_planned.extend(sub_actions)
+
+            unit_result = SyncResult(dry_run=dry_run, actions_planned=sub_actions)
+            if not dry_run:
+                if sub_actions:
+                    self._execute_plan(sub_actions, local_dir, unit_result, progress=progress)
+                    self._merge_result(result, unit_result)
+                # Checkpoint this subtree's folder fingerprints immediately
+                self._checkpoint_subtree_cache(sub_remote, unit_result)
+
+            if progress and progress.on_subtree_done:
+                progress.on_subtree_done(unit_idx, total_units, unit_rel, unit_result)
+
+        if dry_run:
+            return result
+
+        # Save expanded parent folder fingerprints (if clean) and prune stale cache entries
+        if expanded_parents:
+            self._checkpoint_subtree_cache(expanded_parents, result)
+        self.state.prune_folder_cache(all_remote_folders)
+
+        if (full_scan or not folder_cache) and not result.errors:
+            self.state.record_full_scan_time()
+
+        self._record_run_summary(started_at, result)
+        return result
+
+    @staticmethod
+    def _merge_result(total: SyncResult, sub: SyncResult) -> None:
+        total.uploaded.extend(sub.uploaded)
+        total.downloaded.extend(sub.downloaded)
+        total.mkdir_local.extend(sub.mkdir_local)
+        total.mkdir_remote.extend(sub.mkdir_remote)
+        total.deleted_local.extend(sub.deleted_local)
+        total.deleted_remote.extend(sub.deleted_remote)
+        total.conflicts.extend(sub.conflicts)
+        total.skipped.extend(sub.skipped)
+        total.errors.extend(sub.errors)
+
+    def _execute_plan(
+        self,
+        actions: list[SyncAction],
+        local_dir: Path,
+        result: SyncResult,
+        *,
+        progress: SyncProgress | None = None,
+    ) -> None:
         max_bytes = self.config.max_file_size_bytes
         total = len(actions)
         completed = 0
@@ -417,9 +703,7 @@ class SyncEngine:
             if progress and progress.on_action_done:
                 progress.on_action_done(completed, total, action, err_msg)
 
-        # Update folder fingerprint cache for fast subsequent scans
-        self._update_folder_cache(remote_items, result, full_scan=(full_scan or not folder_cache))
-
+    def _record_run_summary(self, started_at: float, result: SyncResult) -> None:
         status = "ok" if not result.errors else "error"
         error_msg = "; ".join(f"{p}: {m}" for p, m in result.errors[:5])
         self.state.record_run(
@@ -436,24 +720,19 @@ class SyncEngine:
                 message=error_msg,
             )
         )
-        return result
 
-    def _update_folder_cache(
+    def _checkpoint_subtree_cache(
         self,
         remote_items: dict[str, RemoteItem],
         result: SyncResult,
-        *,
-        full_scan: bool,
     ) -> None:
-        """Persist fresh folder fingerprints and invalidate any folders mutated remotely."""
+        """Persist fresh folder fingerprints for a completed subtree and invalidate mutated ones."""
         fingerprints: list[FolderFingerprint] = []
-        valid_folders: set[str] = set()
         now = time.time()
 
         for rel_path, item in remote_items.items():
             if item.item_type != "folder":
                 continue
-            valid_folders.add(rel_path)
             if (
                 item.etag is not None
                 and item.direct_children_count is not None
@@ -474,9 +753,7 @@ class SyncEngine:
 
         if fingerprints:
             self.state.save_folder_cache(fingerprints)
-        self.state.prune_folder_cache(valid_folders)
 
-        # Any folder touched by remote writes, errors, or skips must be re-fetched next scan
         dirty_paths: set[str] = set()
         for rel in (
             *result.uploaded,
@@ -488,6 +765,20 @@ class SyncEngine:
             dirty_paths.add(rel)
         if dirty_paths:
             self.state.invalidate_folder_cache(dirty_paths)
+
+    def _update_folder_cache(
+        self,
+        remote_items: dict[str, RemoteItem],
+        result: SyncResult,
+        *,
+        full_scan: bool,
+    ) -> None:
+        """Persist fresh folder fingerprints and invalidate any folders mutated remotely."""
+        valid_folders = {
+            rel_path for rel_path, item in remote_items.items() if item.item_type == "folder"
+        }
+        self._checkpoint_subtree_cache(remote_items, result)
+        self.state.prune_folder_cache(valid_folders)
 
         if full_scan and not result.errors:
             self.state.record_full_scan_time()

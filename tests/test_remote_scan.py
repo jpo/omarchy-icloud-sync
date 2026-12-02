@@ -183,26 +183,73 @@ def test_batched_concurrent_scan_fetches_all_items_in_few_requests() -> None:
     assert folder_counts[-1] == 25  # root + 24 subfolders
 
 
-def test_batch_failure_falls_back_to_individual_fetches() -> None:
+def test_batch_failure_splits_fast_and_recovers_healthy_folders() -> None:
     tree = {
         "FOLDER::root": _folder_entry(
             "FOLDER::root",
             "root",
             [
-                {"drivewsid": "FOLDER::good", "docwsid": "good", "name": "Good", "type": "FOLDER"},
+                {"drivewsid": "FOLDER::good1", "docwsid": "g1", "name": "Good1", "type": "FOLDER"},
+                {"drivewsid": "FOLDER::good2", "docwsid": "g2", "name": "Good2", "type": "FOLDER"},
                 {"drivewsid": "FOLDER::bad", "docwsid": "bad", "name": "Bad", "type": "FOLDER"},
+                {"drivewsid": "FOLDER::good3", "docwsid": "g3", "name": "Good3", "type": "FOLDER"},
             ],
         ),
-        "FOLDER::good": _folder_entry("FOLDER::good", "Good", [_file_entry("FILE::ok", "ok.txt")]),
+        "FOLDER::good1": _folder_entry("FOLDER::good1", "Good1", [_file_entry("FILE::1", "1.txt")]),
+        "FOLDER::good2": _folder_entry("FOLDER::good2", "Good2", [_file_entry("FILE::2", "2.txt")]),
         "FOLDER::bad": _folder_entry("FOLDER::bad", "Bad", []),
+        "FOLDER::good3": _folder_entry("FOLDER::good3", "Good3", [_file_entry("FILE::3", "3.txt")]),
     }
     drive = _FakeDriveService(tree, fail_batch_ids={"FOLDER::bad"})
-    adapter = PyiCloudDriveAdapter(_make_api(drive), scan_workers=2, scan_batch_size=10)
+    adapter = PyiCloudDriveAdapter(_make_api(drive), scan_workers=1, scan_batch_size=10)
+
+    statuses: list[str] = []
+    items = adapter.list_tree(PathFilter(), on_status=statuses.append)
+    assert "Good1/1.txt" in items
+    assert "Good2/2.txt" in items
+    assert "Good3/3.txt" in items
+    assert any("Splitting" in s for s in statuses)
+
+
+def test_weight_aware_batching_splits_heavy_folders() -> None:
+    tree = {
+        "FOLDER::root": _folder_entry(
+            "FOLDER::root",
+            "root",
+            [
+                {
+                    "drivewsid": "FOLDER::heavy1",
+                    "docwsid": "h1",
+                    "name": "Heavy1",
+                    "type": "FOLDER",
+                    "directChildrenCount": 250,
+                },
+                {
+                    "drivewsid": "FOLDER::heavy2",
+                    "docwsid": "h2",
+                    "name": "Heavy2",
+                    "type": "FOLDER",
+                    "directChildrenCount": 250,
+                },
+            ],
+        ),
+        "FOLDER::heavy1": _folder_entry(
+            "FOLDER::heavy1", "Heavy1", [_file_entry("FILE::h1", "a.txt")]
+        ),
+        "FOLDER::heavy2": _folder_entry(
+            "FOLDER::heavy2", "Heavy2", [_file_entry("FILE::h2", "b.txt")]
+        ),
+    }
+    drive = _FakeDriveService(tree)
+    adapter = PyiCloudDriveAdapter(
+        _make_api(drive), scan_workers=1, scan_batch_size=10, batch_max_children=300
+    )
 
     items = adapter.list_tree(PathFilter())
-    assert "Good" in items
-    assert "Good/ok.txt" in items
-    assert set(drive.single_calls) == {"FOLDER::good", "FOLDER::bad"}
+    assert "Heavy1/a.txt" in items
+    assert "Heavy2/b.txt" in items
+    # Each 250-child folder gets its own solo batch because 250 + 250 > 300
+    assert drive.batch_calls == [["FOLDER::heavy1"], ["FOLDER::heavy2"]]
 
 
 def test_scan_prunes_excluded_folders_and_guards_cycles() -> None:

@@ -311,3 +311,94 @@ def test_parallel_transfers_download_and_upload_many_files(tmp_path: Path) -> No
     for i in range(12):
         assert (local_dir / "batch" / f"r_{i}.txt").read_text(encoding="utf-8") == f"remote-{i}"
         assert remote.nodes[f"l_{i}.txt"].content == f"local-{i}".encode()
+
+
+def test_streaming_sync_processes_smallest_first_and_checkpoints(tmp_path: Path) -> None:
+    class StreamingFakeRemote(FakeRemoteDrive):
+        def __init__(self) -> None:
+            super().__init__()
+            self.folder_counts: dict[str, tuple[int, int, int]] = {}  # (direct, files, quota)
+
+        def _to_item(self, rel_path: str, node: _FakeNode) -> RemoteItem:
+            item = super()._to_item(rel_path, node)
+            if node.item_type == "folder" and rel_path in self.folder_counts:
+                direct, files, quota = self.folder_counts[rel_path]
+                item.direct_children_count = direct
+                item.file_count = files
+                item.asset_quota = quota
+            return item
+
+        def list_root_entries(self, path_filter: PathFilter) -> dict[str, RemoteItem]:
+            return {
+                k: self._to_item(k, n)
+                for k, n in sorted(self.nodes.items())
+                if "/" not in k and path_filter.should_sync(k, is_dir=(n.item_type == "folder"))
+            }
+
+        def list_direct_children(
+            self, rel_path: str, path_filter: PathFilter
+        ) -> dict[str, RemoteItem]:
+            prefix = f"{rel_path}/"
+            return {
+                k: self._to_item(k, n)
+                for k, n in sorted(self.nodes.items())
+                if k.startswith(prefix)
+                and "/" not in k[len(prefix) :]
+                and path_filter.should_sync(k, is_dir=(n.item_type == "folder"))
+            }
+
+        def list_subtree(
+            self,
+            root_rel_path: str,
+            path_filter: PathFilter,
+            **_kwargs: object,
+        ) -> dict[str, RemoteItem]:
+            prefix = f"{root_rel_path}/"
+            return {
+                k: self._to_item(k, n)
+                for k, n in sorted(self.nodes.items())
+                if (k == root_rel_path or k.startswith(prefix))
+                and path_filter.should_sync(k, is_dir=(n.item_type == "folder"))
+            }
+
+    local_dir = tmp_path / "iCloud"
+    local_dir.mkdir()
+    remote = StreamingFakeRemote()
+    remote.put_file("Big/b1.txt", b"big1", mtime=1700000000.0)
+    remote.put_file("Small/s1.txt", b"small1", mtime=1700000000.0)
+    remote.put_file("Huge/TinyChild/t1.txt", b"tiny", mtime=1700000000.0)
+    remote.put_file("Huge/LargeChild/l1.txt", b"large", mtime=1700000000.0)
+
+    remote.folder_counts = {
+        "Small": (1, 1, 6),
+        "Big": (1, 200, 50000),
+        "Huge": (2, 1000, 900000),  # triggers 1-level expansion (>= 500)
+        "Huge/TinyChild": (1, 2, 10),
+        "Huge/LargeChild": (1, 998, 899990),
+    }
+
+    cfg = SyncConfig(apple_id="test@icloud.com", local_dir=local_dir, transfer_workers=2)
+    order: list[str] = []
+    checkpointed_mid_run: dict[str, bool] = {}
+
+    with StateStore(tmp_path / "state.db") as state:
+
+        def _on_subtree_start(_i: int, _t: int, rel: str, _est: int | None) -> None:
+            order.append(rel)
+            if rel == "Big":
+                # Small must ALREADY be downloaded and checkpointed in folder_cache!
+                checkpointed_mid_run["small_on_disk"] = (local_dir / "Small" / "s1.txt").exists()
+                checkpointed_mid_run["small_cached"] = "Small" in state.get_folder_cache()
+
+        res = SyncEngine(cfg, state, remote).run_sync(
+            progress=SyncProgress(on_subtree_start=_on_subtree_start)
+        )
+        assert not res.errors
+        assert order == ["Small", "Huge/TinyChild", "Big", "Huge/LargeChild"]
+        assert checkpointed_mid_run == {"small_on_disk": True, "small_cached": True}
+        assert set(res.downloaded) == {
+            "Small/s1.txt",
+            "Huge/TinyChild/t1.txt",
+            "Big/b1.txt",
+            "Huge/LargeChild/l1.txt",
+        }

@@ -31,6 +31,11 @@ DEFAULT_IGNORE_PATTERNS: list[str] = [
     "*.swo",
     "*~",
     ".git/**",
+    "node_modules/**",
+    ".venv/**",
+    "venv/**",
+    "__pycache__/**",
+    "*.pyc",
     ".icloud-sync-*",
     ".icloudignore",
 ]
@@ -91,7 +96,7 @@ class SyncConfig:
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
     max_file_size_mb: int = 512
     scan_workers: int = 4
-    scan_batch_size: int = 25
+    scan_batch_size: int = 12
     transfer_workers: int = 4
     notify_on_auth_required: bool = True
     notify_on_conflict: bool = True
@@ -181,7 +186,7 @@ class SyncConfig:
             ignore_patterns=[str(x) for x in ignore_raw],  # type: ignore[union-attr]
             max_file_size_mb=int(data.get("max_file_size_mb", 512)),
             scan_workers=int(data.get("scan_workers", 4)),
-            scan_batch_size=int(data.get("scan_batch_size", 25)),
+            scan_batch_size=int(data.get("scan_batch_size", 12)),
             transfer_workers=int(data.get("transfer_workers", 4)),
             notify_on_auth_required=bool(data.get("notify_on_auth_required", True)),
             notify_on_conflict=bool(data.get("notify_on_conflict", True)),
