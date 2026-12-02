@@ -11,7 +11,7 @@ import pytest
 
 from icloud_sync.config import SyncConfig
 from icloud_sync.daemon import SyncDaemon
-from icloud_sync.engine import SyncEngine, acquire_sync_lock
+from icloud_sync.engine import SyncEngine, SyncProgress, acquire_sync_lock
 from icloud_sync.ignore import PathFilter
 from icloud_sync.models import AuthRequiredError, RemoteItem, SyncLockedError
 from icloud_sync.state import StateStore
@@ -70,11 +70,21 @@ class FakeRemoteDrive:
             mtime=node.mtime,
         )
 
-    def list_tree(self, path_filter: PathFilter) -> dict[str, RemoteItem]:
+    def list_tree(
+        self,
+        path_filter: PathFilter,
+        *,
+        on_progress=None,
+    ) -> dict[str, RemoteItem]:
         out: dict[str, RemoteItem] = {}
+        folders = 0
         for rel_path, node in sorted(self.nodes.items()):
             if path_filter.should_sync(rel_path, is_dir=(node.item_type == "folder")):
                 out[rel_path] = self._to_item(rel_path, node)
+                if node.item_type == "folder":
+                    folders += 1
+                    if on_progress is not None:
+                        on_progress(folders, len(out), rel_path)
         return out
 
     def download_file(self, remote: RemoteItem, dest_path: Path) -> None:
@@ -243,3 +253,35 @@ def test_daemon_handles_auth_required_and_notifies(tmp_path: Path) -> None:
         last = state.get_last_run()
         assert last is not None
         assert last.status == "auth_required"
+
+
+def test_sync_engine_emits_progress_callbacks(tmp_path: Path) -> None:
+    local_dir = tmp_path / "iCloud"
+    local_dir.mkdir()
+    remote = FakeRemoteDrive()
+    remote.put_file("docs/hello.txt", b"hi", mtime=1700000000.0)
+
+    cfg = SyncConfig(apple_id="test@icloud.com", local_dir=local_dir)
+    phases: list[str] = []
+    scan_events: list[tuple[int, int, str]] = []
+    started: list[str] = []
+    finished: list[tuple[str, str | None]] = []
+    plan_summary: list[tuple[int, int, int]] = []
+
+    progress = SyncProgress(
+        on_phase=phases.append,
+        on_scan_remote=lambda f, i, p: scan_events.append((f, i, p)),
+        on_plan_ready=lambda lc, rc, actions: plan_summary.append((lc, rc, len(actions))),
+        on_action_start=lambda _i, _t, a: started.append(a.rel_path),
+        on_action_done=lambda _i, _t, a, err: finished.append((a.rel_path, err)),
+    )
+
+    with StateStore(tmp_path / "state.db") as state:
+        res = SyncEngine(cfg, state, remote).run_sync(progress=progress)
+
+    assert not res.errors
+    assert phases == ["scan_local", "scan_remote", "plan"]
+    assert scan_events == [(1, 1, "docs")]
+    assert plan_summary == [(0, 2, 2)]
+    assert started == ["docs", "docs/hello.txt"]
+    assert finished == [("docs", None), ("docs/hello.txt", None)]

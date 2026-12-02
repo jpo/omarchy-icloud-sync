@@ -13,6 +13,15 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TextColumn,
+    TimeElapsedColumn,
+)
 from rich.table import Table
 
 from icloud_sync import __version__
@@ -27,8 +36,8 @@ from icloud_sync.config import (
     save_config,
 )
 from icloud_sync.daemon import SyncDaemon
-from icloud_sync.engine import SyncEngine, acquire_sync_lock
-from icloud_sync.models import AuthRequiredError, ICloudSyncError, SyncLockedError
+from icloud_sync.engine import SyncEngine, SyncProgress, acquire_sync_lock
+from icloud_sync.models import AuthRequiredError, ICloudSyncError, SyncAction, SyncLockedError
 from icloud_sync.remote import (
     PyiCloudDriveAdapter,
     clear_session_cache,
@@ -403,10 +412,19 @@ def list_remote(
     console.print(table)
 
 
+def _truncate_path(path: str, max_len: int = 56) -> str:
+    if len(path) <= max_len:
+        return path
+    return "..." + path[-(max_len - 3) :]
+
+
 @app.command()
 def sync(
     dry_run: Annotated[
         bool, typer.Option("--dry-run", "-n", help="Preview changes without applying")
+    ] = False,
+    quiet: Annotated[
+        bool, typer.Option("--quiet", "-q", help="Suppress live progress display")
     ] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
     config_path: Annotated[Path | None, typer.Option("--config", help="Custom config path")] = None,
@@ -415,11 +433,103 @@ def sync(
     _configure_logging(verbose)
     cfg = _load_config_or_exit(config_path)
 
+    show_progress = not quiet and not verbose
+
     try:
         with acquire_sync_lock(blocking=False), StateStore(get_state_db_path()) as state:
-            adapter = PyiCloudDriveAdapter.connect(cfg)
-            engine = SyncEngine(cfg, state, adapter)
-            result = engine.run_sync(dry_run=dry_run)
+            if not show_progress:
+                adapter = PyiCloudDriveAdapter.connect(cfg)
+                engine = SyncEngine(cfg, state, adapter)
+                result = engine.run_sync(dry_run=dry_run)
+            else:
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    MofNCompleteColumn(),
+                    TimeElapsedColumn(),
+                    console=console,
+                    transient=True,
+                ) as progress_bar:
+                    scan_task: TaskID | None = progress_bar.add_task(
+                        "Connecting to iCloud Drive...", total=None
+                    )
+                    transfer_task: TaskID | None = None
+
+                    def _on_phase(phase: str) -> None:
+                        if scan_task is None:
+                            return
+                        labels = {
+                            "scan_local": "Scanning local directory...",
+                            "scan_remote": "Scanning iCloud Drive...",
+                            "plan": "Computing 3-way sync plan...",
+                        }
+                        if phase in labels:
+                            progress_bar.update(scan_task, description=labels[phase])
+
+                    def _on_scan_remote(folders: int, items: int, current_path: str) -> None:
+                        if scan_task is None:
+                            return
+                        short = _truncate_path(current_path, 45)
+                        progress_bar.update(
+                            scan_task,
+                            description=(
+                                f"Scanning iCloud Drive: {folders} folders, {items} items ({short})"
+                            ),
+                        )
+
+                    def _on_plan_ready(
+                        local_count: int, remote_count: int, actions: list[SyncAction]
+                    ) -> None:
+                        nonlocal scan_task, transfer_task
+                        if scan_task is not None:
+                            progress_bar.remove_task(scan_task)
+                            scan_task = None
+                        progress_bar.console.print(
+                            f"Scanned {local_count} local items and {remote_count} remote items "
+                            f"({len(actions)} action(s) planned)."
+                        )
+                        if not dry_run and actions:
+                            transfer_task = progress_bar.add_task(
+                                "Syncing changes...", total=len(actions)
+                            )
+
+                    def _on_action_start(_idx: int, _total: int, action: SyncAction) -> None:
+                        if transfer_task is None:
+                            return
+                        size_hint = ""
+                        if action.remote_item and action.remote_item.size > 0:
+                            size_hint = f" ({_format_size(action.remote_item.size)})"
+                        elif action.local_item and action.local_item.size > 0:
+                            size_hint = f" ({_format_size(action.local_item.size)})"
+                        short = _truncate_path(action.rel_path, 48)
+                        progress_bar.update(
+                            transfer_task,
+                            description=f"{action.kind.value}: {short}{size_hint}",
+                        )
+
+                    def _on_action_done(
+                        _idx: int, _total: int, action: SyncAction, error: str | None
+                    ) -> None:
+                        if transfer_task is not None:
+                            progress_bar.advance(transfer_task, 1)
+                        if error:
+                            progress_bar.console.print(
+                                f"[red]Error[/red] ({action.kind.value} {action.rel_path}): {error}"
+                            )
+
+                    adapter = PyiCloudDriveAdapter.connect(cfg)
+                    engine = SyncEngine(cfg, state, adapter)
+                    result = engine.run_sync(
+                        dry_run=dry_run,
+                        progress=SyncProgress(
+                            on_phase=_on_phase,
+                            on_scan_remote=_on_scan_remote,
+                            on_plan_ready=_on_plan_ready,
+                            on_action_start=_on_action_start,
+                            on_action_done=_on_action_done,
+                        ),
+                    )
     except SyncLockedError as exc:
         console.print(f"[yellow]{exc}[/yellow]")
         raise typer.Exit(code=2) from exc

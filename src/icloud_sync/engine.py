@@ -9,8 +9,9 @@ import os
 import shutil
 import socket
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -32,10 +33,29 @@ from icloud_sync.state import StateStore, SyncRecord, SyncRunInfo
 LOGGER = logging.getLogger(__name__)
 
 
+ScanProgressCallback = Callable[[int, int, str], None]
+
+
+@dataclass(slots=True)
+class SyncProgress:
+    """Optional progress callbacks invoked during a sync run."""
+
+    on_phase: Callable[[str], None] | None = None
+    on_scan_remote: ScanProgressCallback | None = None
+    on_plan_ready: Callable[[int, int, list[SyncAction]], None] | None = None
+    on_action_start: Callable[[int, int, SyncAction], None] | None = None
+    on_action_done: Callable[[int, int, SyncAction, str | None], None] | None = None
+
+
 class RemoteDriveBackend(Protocol):
     """Protocol implemented by PyiCloudDriveAdapter and test fakes."""
 
-    def list_tree(self, path_filter: PathFilter) -> dict[str, RemoteItem]:
+    def list_tree(
+        self,
+        path_filter: PathFilter,
+        *,
+        on_progress: ScanProgressCallback | None = None,
+    ) -> dict[str, RemoteItem]:
         """Return all synced remote items keyed by normalized POSIX rel_path."""
         ...
 
@@ -221,7 +241,12 @@ class SyncEngine:
         self.state = state
         self.remote = remote
 
-    def run_sync(self, *, dry_run: bool = False) -> SyncResult:
+    def run_sync(
+        self,
+        *,
+        dry_run: bool = False,
+        progress: SyncProgress | None = None,
+    ) -> SyncResult:
         """Perform one complete 3-way sync pass."""
         started_at = time.time()
         local_dir = self.config.local_dir
@@ -235,9 +260,19 @@ class SyncEngine:
         )
 
         baseline = self.state.get_all()
+        if progress and progress.on_phase:
+            progress.on_phase("scan_local")
         local_items = scan_local_tree(local_dir, path_filter)
-        remote_items = self.remote.list_tree(path_filter)
 
+        if progress and progress.on_phase:
+            progress.on_phase("scan_remote")
+        remote_items = self.remote.list_tree(
+            path_filter,
+            on_progress=progress.on_scan_remote if progress else None,
+        )
+
+        if progress and progress.on_phase:
+            progress.on_phase("plan")
         actions = plan_sync(
             baseline,
             local_items,
@@ -246,19 +281,28 @@ class SyncEngine:
             delete_policy=self.config.delete_policy,
             hash_fn=lambda item: compute_sha256(item.abs_path),
         )
+        if progress and progress.on_plan_ready:
+            progress.on_plan_ready(len(local_items), len(remote_items), actions)
 
         result = SyncResult(dry_run=dry_run, actions_planned=actions)
         if dry_run:
             return result
 
         max_bytes = self.config.max_file_size_bytes
+        total = len(actions)
 
-        for action in actions:
+        for idx, action in enumerate(actions, start=1):
+            if progress and progress.on_action_start:
+                progress.on_action_start(idx, total, action)
+            err_msg: str | None = None
             try:
                 self._execute_action(action, local_dir, max_bytes, result)
             except Exception as exc:
                 LOGGER.exception("Sync action %s failed for %s", action.kind, action.rel_path)
-                result.errors.append((action.rel_path, str(exc)))
+                err_msg = str(exc)
+                result.errors.append((action.rel_path, err_msg))
+            if progress and progress.on_action_done:
+                progress.on_action_done(idx, total, action, err_msg)
 
         status = "ok" if not result.errors else "error"
         error_msg = "; ".join(f"{p}: {m}" for p, m in result.errors[:5])

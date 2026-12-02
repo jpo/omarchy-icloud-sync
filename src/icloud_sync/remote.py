@@ -13,6 +13,7 @@ from datetime import UTC
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import requests
 from pyicloud import PyiCloudService
 from pyicloud.exceptions import (
     PyiCloud2FARequiredException,
@@ -33,6 +34,33 @@ from icloud_sync.ignore import PathFilter
 from icloud_sync.models import AuthRequiredError, ICloudSyncError, RateLimitError, RemoteItem
 
 LOGGER = logging.getLogger(__name__)
+
+DEFAULT_CONNECT_TIMEOUT = 15.0
+DEFAULT_READ_TIMEOUT = 60.0
+
+ScanProgressCallback = Callable[[int, int, str], None]
+
+
+def enforce_session_timeout(
+    api: PyiCloudService,
+    *,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+) -> None:
+    """Wrap pyicloud's session.request so calls without a timeout cannot hang indefinitely."""
+    session = getattr(api, "session", None)
+    if session is None or getattr(session, "_icloud_sync_timeout_patched", False):
+        return
+
+    original_request = session.request
+
+    def _request_with_timeout(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = (connect_timeout, read_timeout)
+        return original_request(*args, **kwargs)
+
+    session.request = _request_with_timeout  # type: ignore[method-assign]
+    session._icloud_sync_timeout_patched = True  # type: ignore[attr-defined]
 
 
 def is_1password_available() -> bool:
@@ -118,7 +146,15 @@ def _is_auth_error(exc: Exception) -> bool:
 def _is_retryable_error(exc: Exception) -> bool:
     if isinstance(
         exc,
-        (PyiCloudConnectionException, PyiCloudServiceUnavailable, ConnectionError, TimeoutError),
+        (
+            PyiCloudConnectionException,
+            PyiCloudServiceUnavailable,
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            ConnectionError,
+            TimeoutError,
+        ),
     ):
         return True
     if isinstance(exc, PyiCloudAPIResponseException):
@@ -220,6 +256,7 @@ def create_pyicloud_service(
                 authenticate=False,
                 pause_2fa=True,
             )
+            enforce_session_timeout(api)
             api.authenticate(pause_2fa=True)
             return api
         except Exception as exc:
@@ -230,13 +267,17 @@ def create_pyicloud_service(
             raise ICloudSyncError(f"Failed to connect to iCloud: {exc}") from exc
 
     try:
-        return PyiCloudService(
+        api = PyiCloudService(
             apple_id=apple_id,
             password=password,
             cookie_directory=str(cookie_dir),
             china_mainland=china_mainland,
+            authenticate=False,
             pause_2fa=pause_2fa,
         )
+        enforce_session_timeout(api)
+        api.authenticate(pause_2fa=pause_2fa)
+        return api
     except Exception as exc:
         if _is_auth_error(exc):
             raise AuthRequiredError(f"iCloud login failed or requires 2FA: {exc}") from exc
@@ -251,6 +292,7 @@ class PyiCloudDriveAdapter:
             raise AuthRequiredError(
                 "iCloud session requires Two-Factor Authentication. Run 'icloud-sync reauth'."
             )
+        enforce_session_timeout(api)
         self.api = api
         self._node_cache: dict[str, DriveNode] = {}
 
@@ -300,12 +342,18 @@ class PyiCloudDriveAdapter:
         items.sort(key=lambda i: (i.item_type != "folder", i.rel_path.lower()))
         return items
 
-    def list_tree(self, path_filter: PathFilter) -> dict[str, RemoteItem]:
+    def list_tree(
+        self,
+        path_filter: PathFilter,
+        *,
+        on_progress: ScanProgressCallback | None = None,
+    ) -> dict[str, RemoteItem]:
         """Recursively traverse iCloud Drive and return filtered RemoteItem snapshots."""
         self._node_cache.clear()
         root = self._get_root(refresh=True)
         items: dict[str, RemoteItem] = {}
-        self._walk_folder(root, "", path_filter, items)
+        folders_scanned = [0]
+        self._walk_folder(root, "", path_filter, items, folders_scanned, on_progress)
         return items
 
     def _walk_folder(
@@ -314,7 +362,12 @@ class PyiCloudDriveAdapter:
         prefix: str,
         path_filter: PathFilter,
         out: dict[str, RemoteItem],
+        folders_scanned: list[int],
+        on_progress: ScanProgressCallback | None,
     ) -> None:
+        folders_scanned[0] += 1
+        if on_progress is not None:
+            on_progress(folders_scanned[0], len(out), prefix or "/")
         try:
             children = _with_retry(lambda: folder_node.get_children(force=True))
         except KeyError:
@@ -337,7 +390,7 @@ class PyiCloudDriveAdapter:
             self._node_cache[rel_path] = child
             out[rel_path] = _node_to_remote_item(rel_path, child)
             if is_folder:
-                self._walk_folder(child, rel_path, path_filter, out)
+                self._walk_folder(child, rel_path, path_filter, out, folders_scanned, on_progress)
 
     def download_file(self, remote: RemoteItem, dest_path: Path) -> None:
         """Download a remote file atomically to dest_path."""

@@ -179,6 +179,24 @@ def test_passwordless_connect_requires_cached_session(tmp_path: Path) -> None:
         )
 
 
+def test_enforce_session_timeout_injects_default_and_is_idempotent() -> None:
+    recorded: list[object] = []
+
+    class DummySession:
+        def request(self, *args: object, **kwargs: object) -> str:
+            recorded.append(kwargs.get("timeout"))
+            return "ok"
+
+    api = SimpleNamespace(session=DummySession())
+    remote.enforce_session_timeout(api, connect_timeout=10.0, read_timeout=30.0)  # type: ignore[arg-type]
+    # Calling twice must not double-wrap
+    remote.enforce_session_timeout(api, connect_timeout=99.0, read_timeout=99.0)  # type: ignore[arg-type]
+
+    assert api.session.request("GET", "https://example.com") == "ok"
+    assert api.session.request("GET", "https://example.com", timeout=5.0) == "ok"
+    assert recorded == [(10.0, 30.0), 5.0]
+
+
 def test_render_systemd_unit() -> None:
     unit = render_unit_file("/usr/local/bin/icloud-sync daemon")
     assert "ExecStart=/usr/local/bin/icloud-sync daemon" in unit
