@@ -6,9 +6,12 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -47,7 +50,7 @@ def enforce_session_timeout(
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
     read_timeout: float = DEFAULT_READ_TIMEOUT,
 ) -> None:
-    """Wrap pyicloud's session.request so calls without a timeout cannot hang indefinitely."""
+    """Wrap pyicloud's session for default HTTP timeouts and thread-safe cookie saving."""
     session = getattr(api, "session", None)
     if session is None or getattr(session, "_icloud_sync_timeout_patched", False):
         return
@@ -60,6 +63,22 @@ def enforce_session_timeout(
         return original_request(*args, **kwargs)
 
     session.request = _request_with_timeout  # type: ignore[method-assign]
+
+    # Serialize session metadata updates & cookie jar saves across worker threads
+    session_lock = threading.Lock()
+    for method_name in ("_update_session_data", "_save_session_data"):
+        orig = getattr(session, method_name, None)
+        if callable(orig):
+
+            def _make_locked(fn: Callable[..., Any]) -> Callable[..., Any]:
+                def _locked(*args: Any, **kwargs: Any) -> Any:
+                    with session_lock:
+                        return fn(*args, **kwargs)
+
+                return _locked
+
+            setattr(session, method_name, _make_locked(orig))
+
     session._icloud_sync_timeout_patched = True  # type: ignore[attr-defined]
 
 
@@ -287,14 +306,30 @@ def create_pyicloud_service(
 class PyiCloudDriveAdapter:
     """RemoteDriveBackend implementation backed by pyicloud's DriveService."""
 
-    def __init__(self, api: PyiCloudService) -> None:
+    def __init__(
+        self,
+        api: PyiCloudService,
+        *,
+        scan_workers: int = 4,
+        scan_batch_size: int = 25,
+    ) -> None:
         if api.requires_2fa or api.requires_2sa:
             raise AuthRequiredError(
                 "iCloud session requires Two-Factor Authentication. Run 'icloud-sync reauth'."
             )
         enforce_session_timeout(api)
         self.api = api
+        self.scan_workers = max(1, scan_workers)
+        self.scan_batch_size = max(1, scan_batch_size)
+        self._drive_service: Any | None = None
         self._node_cache: dict[str, DriveNode] = {}
+
+    @property
+    def _drive(self) -> Any:
+        """Cache api.drive once so pyicloud doesn't POST /requestWebAccessState on every access."""
+        if self._drive_service is None:
+            self._drive_service = self.api.drive
+        return self._drive_service
 
     @classmethod
     def connect(
@@ -313,13 +348,18 @@ class PyiCloudDriveAdapter:
             china_mainland=config.china_mainland,
             pause_2fa=True,
         )
-        return cls(api)
+        return cls(
+            api,
+            scan_workers=config.scan_workers,
+            scan_batch_size=config.scan_batch_size,
+        )
 
     def _get_root(self, *, refresh: bool = False) -> DriveNode:
         def _op() -> DriveNode:
+            drive = self._drive
             if refresh:
-                self.api.drive.refresh_root()
-            return self.api.drive.root
+                drive.refresh_root()
+            return drive.root
 
         return _with_retry(_op)
 
@@ -348,49 +388,171 @@ class PyiCloudDriveAdapter:
         *,
         on_progress: ScanProgressCallback | None = None,
     ) -> dict[str, RemoteItem]:
-        """Recursively traverse iCloud Drive and return filtered RemoteItem snapshots."""
+        """Traverse iCloud Drive using batched + concurrent BFS folder fetches."""
         self._node_cache.clear()
         root = self._get_root(refresh=True)
         items: dict[str, RemoteItem] = {}
-        folders_scanned = [0]
-        self._walk_folder(root, "", path_filter, items, folders_scanned, on_progress)
+        seen_drivewsids: set[str] = set()
+        pending: deque[tuple[str, DriveNode]] = deque()
+        folders_scanned = 0
+
+        root_id = str(root.data.get("drivewsid") or "")
+        if root_id:
+            seen_drivewsids.add(root_id)
+
+        drive = self._drive
+
+        def _process_children(prefix: str, raw_children: list[dict[str, Any]]) -> None:
+            for item_data in raw_children:
+                child = DriveNode(drive, item_data)
+                if child.type in ("trash", "unknown"):
+                    continue
+                name = child.name
+                if not name or "/" in name:
+                    LOGGER.warning("Skipping remote item with unsafe name: %r", name)
+                    continue
+
+                rel_path = f"{prefix}/{name}" if prefix else name
+                is_folder = child.type in ("folder", "app_library")
+                if not path_filter.should_sync(rel_path, is_dir=is_folder):
+                    continue
+
+                self._node_cache[rel_path] = child
+                items[rel_path] = _node_to_remote_item(rel_path, child)
+                if is_folder:
+                    child_id = str(child.data.get("drivewsid") or "")
+                    if child_id and child_id in seen_drivewsids:
+                        continue
+                    if child_id:
+                        seen_drivewsids.add(child_id)
+                    pending.append((rel_path, child))
+
+        # Root already contains its direct items from refresh_root()
+        folders_scanned += 1
+        if on_progress is not None:
+            on_progress(folders_scanned, len(items), "/")
+        root_items = root.data.get("items")
+        if isinstance(root_items, list):
+            _process_children("", list(root_items))
+        else:
+            pending.append(("", root))
+
+        if not pending:
+            return items
+
+        with ThreadPoolExecutor(max_workers=self.scan_workers) as pool:
+            in_flight: dict[
+                Future[list[tuple[str, DriveNode, dict[str, Any] | None]]],
+                list[tuple[str, DriveNode]],
+            ] = {}
+
+            while pending or in_flight:
+                while pending and len(in_flight) < self.scan_workers:
+                    batch: list[tuple[str, DriveNode]] = []
+                    while pending and len(batch) < self.scan_batch_size:
+                        batch.append(pending.popleft())
+                    future = pool.submit(self._fetch_folders_batch, batch)
+                    in_flight[future] = batch
+
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    in_flight.pop(fut)
+                    results = fut.result()
+                    last_path = "/"
+                    for prefix, folder_node, node_data in results:
+                        folders_scanned += 1
+                        last_path = prefix or "/"
+                        if not node_data or "items" not in node_data:
+                            LOGGER.debug("Skipping unreadable remote folder %s", last_path)
+                            continue
+                        raw_items = node_data.get("items")
+                        if not isinstance(raw_items, list):
+                            continue
+                        folder_node.data = {**folder_node.data, **node_data}
+                        _process_children(prefix, list(raw_items))
+                    if on_progress is not None:
+                        on_progress(folders_scanned, len(items), last_path)
+
         return items
 
-    def _walk_folder(
+    def _fetch_folders_batch(
         self,
-        folder_node: DriveNode,
-        prefix: str,
-        path_filter: PathFilter,
-        out: dict[str, RemoteItem],
-        folders_scanned: list[int],
-        on_progress: ScanProgressCallback | None,
-    ) -> None:
-        folders_scanned[0] += 1
-        if on_progress is not None:
-            on_progress(folders_scanned[0], len(out), prefix or "/")
+        batch: list[tuple[str, DriveNode]],
+    ) -> list[tuple[str, DriveNode, dict[str, Any] | None]]:
+        """Fetch folder inventories for a batch in one /retrieveItemDetailsInFolders call."""
+        drive = self._drive
+        payload: list[dict[str, Any]] = []
+        for _, node in batch:
+            entry: dict[str, Any] = {
+                "drivewsid": node.data["drivewsid"],
+                "partialData": False,
+            }
+            if node.data.get("shareID"):
+                entry["shareID"] = node.data["shareID"]
+            payload.append(entry)
+
+        def _batch_op() -> list[dict[str, Any]]:
+            response = drive.session.post(
+                drive.service_root + "/retrieveItemDetailsInFolders",
+                params=drive.params,
+                json=payload,
+                allow_redirects=False,
+            )
+            drive._raise_if_error(response)
+            body = response.json()
+            if not isinstance(body, list):
+                raise ValueError("Unexpected non-list response from retrieveItemDetailsInFolders")
+            return body
+
         try:
-            children = _with_retry(lambda: folder_node.get_children(force=True))
-        except KeyError:
-            LOGGER.debug("Skipping unreadable remote folder %s", prefix or "/")
-            return
+            raw_results = _with_retry(_batch_op)
+        except AuthRequiredError:
+            raise
+        except Exception as exc:
+            if len(batch) == 1:
+                LOGGER.warning("Failed to fetch folder %s: %s", batch[0][0], exc)
+                return [(batch[0][0], batch[0][1], None)]
+            LOGGER.warning(
+                "Batch folder fetch (%d folders) failed (%s); falling back to single requests",
+                len(batch),
+                exc,
+            )
+            return self._fetch_folders_individually(batch)
 
-        for child in children:
-            if child.type in ("trash", "unknown"):
-                continue
-            name = child.name
-            if not name or "/" in name:
-                LOGGER.warning("Skipping remote item with unsafe name: %r", name)
-                continue
+        by_id: dict[str, dict[str, Any]] = {
+            str(entry["drivewsid"]): entry
+            for entry in raw_results
+            if isinstance(entry, dict) and entry.get("drivewsid")
+        }
 
-            rel_path = f"{prefix}/{name}" if prefix else name
-            is_folder = child.type in ("folder", "app_library")
-            if not path_filter.should_sync(rel_path, is_dir=is_folder):
-                continue
+        matched: list[tuple[str, DriveNode, dict[str, Any] | None]] = []
+        for idx, (prefix, node) in enumerate(batch):
+            wsid = str(node.data.get("drivewsid") or "")
+            node_data = by_id.get(wsid)
+            if node_data is None and idx < len(raw_results) and isinstance(raw_results[idx], dict):
+                node_data = raw_results[idx]
+            matched.append((prefix, node, node_data))
+        return matched
 
-            self._node_cache[rel_path] = child
-            out[rel_path] = _node_to_remote_item(rel_path, child)
-            if is_folder:
-                self._walk_folder(child, rel_path, path_filter, out, folders_scanned, on_progress)
+    def _fetch_folders_individually(
+        self,
+        batch: list[tuple[str, DriveNode]],
+    ) -> list[tuple[str, DriveNode, dict[str, Any] | None]]:
+        """Fallback path fetching each folder in a failed batch individually."""
+        drive = self._drive
+        results: list[tuple[str, DriveNode, dict[str, Any] | None]] = []
+        for prefix, node in batch:
+            try:
+                data = _with_retry(
+                    lambda n=node: drive.get_node_data(n.data["drivewsid"], n.data.get("shareID"))
+                )
+                results.append((prefix, node, data))
+            except AuthRequiredError:
+                raise
+            except Exception as exc:
+                LOGGER.warning("Skipping remote folder %s after error: %s", prefix, exc)
+                results.append((prefix, node, None))
+        return results
 
     def download_file(self, remote: RemoteItem, dest_path: Path) -> None:
         """Download a remote file atomically to dest_path."""
@@ -503,7 +665,7 @@ class PyiCloudDriveAdapter:
             # Attempt best-effort recovery of the previous remote version on upload failure
             if trashed_info is not None:
                 try:
-                    self.api.drive.recover_items_from_trash(trashed_info[0], trashed_info[1])
+                    self._drive.recover_items_from_trash(trashed_info[0], trashed_info[1])
                 except Exception:
                     LOGGER.warning(
                         "Failed to recover previous remote version of %s from iCloud Trash",

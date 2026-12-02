@@ -90,6 +90,8 @@ class SyncConfig:
     include_folders: list[str] = field(default_factory=list)
     ignore_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_PATTERNS))
     max_file_size_mb: int = 512
+    scan_workers: int = 4
+    scan_batch_size: int = 25
     notify_on_auth_required: bool = True
     notify_on_conflict: bool = True
     notify_on_error: bool = True
@@ -120,6 +122,10 @@ class SyncConfig:
             )
         if self.max_file_size_mb < 0:
             raise ValueError("max_file_size_mb must be >= 0 (0 means unlimited).")
+        if not 1 <= self.scan_workers <= 16:
+            raise ValueError("scan_workers must be between 1 and 16.")
+        if not 1 <= self.scan_batch_size <= 50:
+            raise ValueError("scan_batch_size must be between 1 and 50.")
 
     @property
     def max_file_size_bytes(self) -> int | None:
@@ -141,6 +147,8 @@ class SyncConfig:
             "include_folders": list(self.include_folders),
             "ignore_patterns": list(self.ignore_patterns),
             "max_file_size_mb": self.max_file_size_mb,
+            "scan_workers": self.scan_workers,
+            "scan_batch_size": self.scan_batch_size,
             "notify_on_auth_required": self.notify_on_auth_required,
             "notify_on_conflict": self.notify_on_conflict,
             "notify_on_error": self.notify_on_error,
@@ -168,6 +176,8 @@ class SyncConfig:
             include_folders=[str(x).strip("/") for x in include_raw if str(x).strip("/")],  # type: ignore[union-attr]
             ignore_patterns=[str(x) for x in ignore_raw],  # type: ignore[union-attr]
             max_file_size_mb=int(data.get("max_file_size_mb", 512)),
+            scan_workers=int(data.get("scan_workers", 4)),
+            scan_batch_size=int(data.get("scan_batch_size", 25)),
             notify_on_auth_required=bool(data.get("notify_on_auth_required", True)),
             notify_on_conflict=bool(data.get("notify_on_conflict", True)),
             notify_on_error=bool(data.get("notify_on_error", True)),
