@@ -1,6 +1,8 @@
 package ignore
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -97,6 +99,23 @@ func (f *PathFilter) IsIncluded(relPath string, isDir bool) bool {
 // ShouldSync returns true if relPath is included and not ignored.
 func (f *PathFilter) ShouldSync(relPath string, isDir bool) bool {
 	return f.IsIncluded(relPath, isDir) && !f.IsIgnored(relPath)
+}
+
+// Signature returns a deterministic hash of all active ignore patterns and include folders.
+// Used to invalidate cached folder fingerprints whenever filtering rules change.
+func (f *PathFilter) Signature() string {
+	h := sha256.New()
+	h.Write([]byte("ignore:\n"))
+	for _, p := range f.IgnorePatterns {
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	h.Write([]byte("\ninclude:\n"))
+	for _, inc := range f.IncludeFolders {
+		h.Write([]byte(inc))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func matchPattern(norm string, parts []string, pattern string) bool {

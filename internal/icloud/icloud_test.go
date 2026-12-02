@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jpo/icloud-sync/internal/engine"
 	"github.com/jpo/icloud-sync/internal/icloud"
@@ -453,5 +455,291 @@ func TestUploadSafetyChecksSourceAndRecoversOnCommitError(t *testing.T) {
 	}
 	if trashed.Load() != 1 || recovered.Load() != 1 {
 		t.Fatalf("expected trash=1 and recover=1, got trash=%d recover=%d", trashed.Load(), recovered.Load())
+	}
+}
+
+func TestDeleteFolderRefreshesStaleETagAndChecksItemStatus(t *testing.T) {
+	var trashETags []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			var req []map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			id, _ := req[0]["drivewsid"].(string)
+			switch id {
+			case "FOLDER::com.apple.CloudDocs::root":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"drivewsid": id,
+						"type":      "FOLDER",
+						"items": []map[string]any{
+							{"drivewsid": "FOLDER::com.apple.CloudDocs::d1", "docwsid": "d1", "name": "Temp", "type": "FOLDER", "etag": "etag-old"},
+						},
+					},
+				})
+			case "FOLDER::com.apple.CloudDocs::d1":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"drivewsid": id, "type": "FOLDER", "etag": "etag-fresh", "items": []any{}},
+				})
+			}
+		case "/moveItemsToTrash":
+			var body struct {
+				Items []struct {
+					ETag string `json:"etag"`
+				} `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			et := body.Items[0].ETag
+			trashETags = append(trashETags, et)
+			if et != "etag-fresh" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{"status": "CONFLICT"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"status": "OK"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	// Seed cache with stale etag-old via ListRootEntries
+	if _, err := adapter.ListRootEntries(context.Background(), ignore.New(nil, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := adapter.Delete(context.Background(), models.RemoteItem{
+		RelPath:   "Temp",
+		ItemType:  models.ItemTypeFolder,
+		DrivewsID: "FOLDER::com.apple.CloudDocs::d1",
+	}, true); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	if len(trashETags) != 1 || trashETags[0] != "etag-fresh" {
+		t.Fatalf("expected moveItemsToTrash to use refreshed etag-fresh, got %v", trashETags)
+	}
+}
+
+func TestFolderRetryStatusAndWrongIDAreRejected(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/retrieveItemDetailsInFolders" {
+			var req []map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			id, _ := req[0]["drivewsid"].(string)
+			switch id {
+			case "FOLDER::com.apple.CloudDocs::root":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"drivewsid": id,
+						"type":      "FOLDER",
+						"items": []map[string]any{
+							{"drivewsid": "FOLDER::com.apple.CloudDocs::retryme", "docwsid": "retryme", "name": "RetryDir", "type": "FOLDER", "directChildrenCount": 1},
+						},
+					},
+				})
+			case "FOLDER::com.apple.CloudDocs::retryme":
+				// Apple RETRY status with empty items must NOT be accepted as an empty folder!
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"drivewsid": id, "type": "FOLDER", "status": "RETRY", "items": []any{}},
+				})
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := adapter.ListTree(ctx, ignore.New(nil, nil), engine.ListTreeOptions{})
+	if err == nil {
+		t.Fatal("expected error for folder returning status=RETRY with empty items, got nil")
+	}
+}
+
+func TestDeleteRefusesNonEmptyFolderAndReplacementFile(t *testing.T) {
+	var deleteCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			var req []map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			id, _ := req[0]["drivewsid"].(string)
+			switch id {
+			case "FOLDER::com.apple.CloudDocs::root":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"drivewsid": id,
+						"type":      "FOLDER",
+						"items": []map[string]any{
+							{"drivewsid": "FOLDER::com.apple.CloudDocs::has-ignored", "docwsid": "hi", "name": "HasIgnored", "type": "FOLDER", "etag": "e1"},
+							{"drivewsid": "FILE::com.apple.CloudDocs::new-replacement", "docwsid": "nr", "name": "file", "extension": "txt", "type": "FILE", "etag": "etag-new"},
+						},
+					},
+				})
+			case "FOLDER::com.apple.CloudDocs::has-ignored":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"drivewsid": id,
+						"type":      "FOLDER",
+						"etag":      "e1",
+						"items": []map[string]any{
+							{"drivewsid": "FILE::com.apple.CloudDocs::ds", "name": ".DS_Store", "type": "FILE"},
+						},
+					},
+				})
+			}
+		case "/moveItemsToTrash", "/deleteItems":
+			deleteCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{{"status": "OK"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+
+	// 1. Folder containing an ignored child (.DS_Store) must NOT be deleted remotely.
+	err := adapter.Delete(context.Background(), models.RemoteItem{
+		RelPath:   "HasIgnored",
+		ItemType:  models.ItemTypeFolder,
+		DrivewsID: "FOLDER::com.apple.CloudDocs::has-ignored",
+	}, true)
+	if !errors.Is(err, models.ErrRemoteFolderNotEmpty) {
+		t.Fatalf("expected ErrRemoteFolderNotEmpty, got %v", err)
+	}
+
+	// 2. File whose remote DrivewsID was replaced must NOT be deleted remotely.
+	oldETag := "etag-old"
+	err = adapter.Delete(context.Background(), models.RemoteItem{
+		RelPath:   "file.txt",
+		ItemType:  models.ItemTypeFile,
+		DrivewsID: "FILE::com.apple.CloudDocs::old-id",
+		ETag:      &oldETag,
+	}, false)
+	if !errors.Is(err, models.ErrRemoteChanged) {
+		t.Fatalf("expected ErrRemoteChanged when remote file was replaced, got %v", err)
+	}
+	if deleteCalls.Load() != 0 {
+		t.Fatalf("expected 0 remote delete HTTP calls, got %d", deleteCalls.Load())
+	}
+}
+
+func TestCanceledUploadStillRecoversTrashedPreviousVersion(t *testing.T) {
+	var recovered atomic.Int32
+	uploadStarted := make(chan struct{})
+	releaseUpload := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{"drivewsid": "FILE::com.apple.CloudDocs::f1", "docwsid": "f1", "name": "doc", "extension": "txt", "type": "FILE", "etag": "e1", "size": 5, "zone": "com.apple.CloudDocs"},
+					},
+				},
+			})
+		case "/moveItemsToTrash":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"drivewsid": "FILE::com.apple.CloudDocs::f1", "etag": "e1-trashed", "status": "OK"}},
+			})
+		case "/ws/com.apple.CloudDocs/upload/web":
+			close(uploadStarted)
+			select {
+			case <-r.Context().Done():
+			case <-releaseUpload:
+			}
+			w.WriteHeader(http.StatusRequestTimeout)
+		case "/putBackItemsFromTrash":
+			recovered.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		close(releaseUpload)
+		srv.Close()
+	}()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	cookieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-VALIDATE", Value: "t=tok:end", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cookieSrv.Close()
+	if r, err := adapter.Client.Session().Do(context.Background(), http.MethodGet, cookieSrv.URL, icloud.RequestOptions{}); err == nil {
+		_ = r.Body.Close()
+	}
+
+	localFile := filepath.Join(t.TempDir(), "doc.txt")
+	_ = os.WriteFile(localFile, []byte("hello"), 0o644)
+
+	go func() {
+		<-uploadStarted
+		cancel()
+	}()
+
+	existing := &models.RemoteItem{RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::com.apple.CloudDocs::f1"}
+	_, err := adapter.UploadFile(ctx, "doc.txt", localFile, existing)
+	if err == nil {
+		t.Fatal("expected canceled upload error")
+	}
+	if recovered.Load() != 1 {
+		t.Fatalf("expected recoverFromTrash to run despite canceled ctx, got recovered=%d", recovered.Load())
+	}
+}
+
+func TestStaleSessionDoesNotOverwriteFreshLogin(t *testing.T) {
+	sessDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Apple-Session-Token", r.URL.Query().Get("tok"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Process A (daemon) loads session and persists tok-old
+	sOld, err := icloud.NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-old", icloud.RequestOptions{})
+	_ = r1.Body.Close()
+
+	// Process B (reauth) clears cache and writes fresh tok-new
+	_ = icloud.ClearSessionCache(sessDir)
+	sNew, err := icloud.NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, _ := sNew.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-new", icloud.RequestOptions{})
+	_ = r2.Body.Close()
+
+	// Stale Process A receives a response and attempts to save tok-stale — must NOT overwrite tok-new!
+	r3, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-stale", icloud.RequestOptions{})
+	_ = r3.Body.Close()
+
+	sCheck, err := icloud.NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sCheck.GetData("session_token"); got != "tok-new" {
+		t.Fatalf("stale session overwrote fresh credentials: got %q, want tok-new", got)
 	}
 }

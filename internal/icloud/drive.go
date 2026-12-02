@@ -431,6 +431,26 @@ func (a *DriveAdapter) retrieveFolders(ctx context.Context, payload []map[string
 	return out, nil
 }
 
+func validateFolderEntryStatus(entry map[string]any, expectedID string) error {
+	if expectedID != "" {
+		id, _ := entry["drivewsid"].(string)
+		if id != expectedID {
+			return fmt.Errorf("remote folder response drivewsid mismatch: got %q, want %q", id, expectedID)
+		}
+	}
+	if st, _ := entry["status"].(string); st != "" && !strings.EqualFold(st, "OK") {
+		if strings.EqualFold(st, "RETRY") {
+			// Return HTTP 503-equivalent retryable APIError so withRetry retries transient Apple RETRY statuses.
+			return &APIError{StatusCode: http.StatusServiceUnavailable, Code: st, Reason: "iCloud folder status RETRY"}
+		}
+		if strings.EqualFold(st, "NOT_FOUND") {
+			return os.ErrNotExist
+		}
+		return &APIError{StatusCode: http.StatusOK, Code: st, Reason: fmt.Sprintf("iCloud folder status %s", st)}
+	}
+	return nil
+}
+
 func (a *DriveAdapter) getNodeData(ctx context.Context, drivewsID string, shareID any) (map[string]any, error) {
 	entry := map[string]any{
 		"drivewsid":   drivewsID,
@@ -439,16 +459,21 @@ func (a *DriveAdapter) getNodeData(ctx context.Context, drivewsID string, shareI
 	if shareID != nil {
 		entry["shareID"] = shareID
 	}
-	items, err := withRetry(ctx, 4, 2*time.Second, func() ([]map[string]any, error) {
-		return a.retrieveFolders(ctx, []map[string]any{entry}, defaultRequestTimeout)
+	return withRetry(ctx, 4, 2*time.Second, func() (map[string]any, error) {
+		items, err := a.retrieveFolders(ctx, []map[string]any{entry}, defaultRequestTimeout)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			if id, _ := item["drivewsid"].(string); id == drivewsID {
+				if err := validateFolderEntryStatus(item, drivewsID); err != nil {
+					return nil, err
+				}
+				return item, nil
+			}
+		}
+		return nil, fmt.Errorf("missing matching drivewsid %s in retrieveItemDetailsInFolders response", drivewsID)
 	})
-	if err != nil {
-		return nil, err
-	}
-	if len(items) == 0 {
-		return nil, fmt.Errorf("empty response for drivewsid %s", drivewsID)
-	}
-	return items[0], nil
 }
 
 func (a *DriveAdapter) getRoot(ctx context.Context, refresh bool) (*DriveNode, error) {
@@ -961,14 +986,22 @@ func (a *DriveAdapter) fetchFoldersBatch(
 
 	matched := make([]batchEntryResult, 0, len(batch))
 	missingOrIncomplete := false
+	var singleErr error
 	for _, pf := range batch {
 		nodeData := byID[pf.node.DrivewsID()]
 		if nodeData == nil {
 			missingOrIncomplete = true
+			singleErr = fmt.Errorf("incomplete remote folder listing for %s (missing drivewsid match)", pf.relPath)
+			break
+		}
+		if stErr := validateFolderEntryStatus(nodeData, pf.node.DrivewsID()); stErr != nil {
+			missingOrIncomplete = true
+			singleErr = fmt.Errorf("invalid remote folder status for %s: %w", pf.relPath, stErr)
 			break
 		}
 		if _, hasItems := nodeData["items"].([]any); !hasItems {
 			missingOrIncomplete = true
+			singleErr = fmt.Errorf("incomplete remote folder listing for %s (missing items array)", pf.relPath)
 			break
 		}
 		matched = append(matched, batchEntryResult{prefix: pf.relPath, node: pf.node, data: nodeData})
@@ -991,7 +1024,17 @@ func (a *DriveAdapter) fetchFoldersBatch(
 			}
 			return append(left, right...), nil
 		}
-		return nil, fmt.Errorf("incomplete remote folder listing for %s (missing drivewsid match or items array)", batch[0].relPath)
+		// Single folder returned RETRY or incomplete data: retry cleanly via getNodeData if RETRY.
+		var apiErr *APIError
+		if errors.As(singleErr, &apiErr) && strings.EqualFold(apiErr.Code, "RETRY") {
+			fresh, err := a.getNodeData(ctx, batch[0].node.DrivewsID(), batch[0].node.Data["shareID"])
+			if err == nil {
+				if _, hasItems := fresh["items"].([]any); hasItems {
+					return []batchEntryResult{{prefix: batch[0].relPath, node: batch[0].node, data: fresh}}, nil
+				}
+			}
+		}
+		return nil, singleErr
 	}
 	return matched, nil
 }
@@ -1390,7 +1433,10 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 
 	recoverPrevious := func() {
 		if trashedID != "" && trashedETag != "" {
-			if recErr := a.recoverFromTrash(ctx, trashedID, trashedETag); recErr != nil {
+			// Detach from caller cancellation so an aborted upload still restores the previous remote copy.
+			recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			if recErr := a.recoverFromTrash(recCtx, trashedID, trashedETag); recErr != nil {
 				slog.Warn("failed to recover previous remote version from iCloud Trash", "path", norm, "err", recErr)
 			}
 		}
@@ -1637,12 +1683,19 @@ func checkJSONPayloadError(statusCode int, body []byte) error {
 }
 
 // Delete removes or moves a remote item to iCloud Trash.
+// - For folders, it refreshes the live remote folder first, refuses to delete if non-empty
+//   (protecting ignored or newly created remote descendants), and uses the fresh ETag.
+// - For files, it pins the delete strictly to the planned DrivewsID and ETag so a newer
+//   replacement file at the same path can never be deleted.
 func (a *DriveAdapter) Delete(ctx context.Context, remote models.RemoteItem, useTrash bool) error {
 	node := a.getCachedNode(remote.RelPath)
 	if node == nil {
 		var err error
 		node, err = a.resolveNode(ctx, remote.RelPath, false)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -1650,23 +1703,123 @@ func (a *DriveAdapter) Delete(ctx context.Context, remote models.RemoteItem, use
 		slog.Info("remote item already absent; nothing to delete", "path", remote.RelPath)
 		return nil
 	}
-	etag := ""
-	if node.ETag() != nil {
-		etag = *node.ETag()
+
+	// Verify the resolved node matches the planned remote identity (prevents deleting a replacement item).
+	if remote.DrivewsID != "" && node.DrivewsID() != remote.DrivewsID {
+		return fmt.Errorf("%w: remote %s now has drivewsid %q (planned %q)", models.ErrRemoteChanged, remote.RelPath, node.DrivewsID(), remote.DrivewsID)
 	}
-	_, err := withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
-		if useTrash {
-			_, err := a.moveItemToTrash(ctx, node.DrivewsID(), etag)
-			return struct{}{}, err
+
+	refreshFolder := func() (string, error) {
+		fresh, err := a.getNodeData(ctx, node.DrivewsID(), node.Data["shareID"])
+		if err != nil {
+			return "", err
 		}
-		return struct{}{}, a.deleteItem(ctx, node.DrivewsID(), etag)
-	})
+		rawItems, hasItems := fresh["items"].([]any)
+		if !hasItems {
+			return "", fmt.Errorf("missing items list when verifying remote folder %s before delete", remote.RelPath)
+		}
+		// Never recursively delete a remote folder that still contains children (e.g. ignored or new remote files).
+		nonTrashChildren := 0
+		for _, raw := range rawItems {
+			if m, ok := raw.(map[string]any); ok {
+				child := &DriveNode{Data: m}
+				if child.Type() != "trash" {
+					nonTrashChildren++
+				}
+			}
+		}
+		if nonTrashChildren > 0 {
+			return "", fmt.Errorf("%w: %s still has %d remote child item(s)", models.ErrRemoteFolderNotEmpty, remote.RelPath, nonTrashChildren)
+		}
+		for k, v := range fresh {
+			node.Data[k] = v
+		}
+		if et := node.ETag(); et != nil {
+			return *et, nil
+		}
+		return "", nil
+	}
+
+	etag := ""
+	if remote.ItemType == models.ItemTypeFolder {
+		freshETag, err := refreshFolder()
+		if errors.Is(err, os.ErrNotExist) {
+			a.cacheMu.Lock()
+			delete(a.nodeCache, remote.RelPath)
+			a.cacheMu.Unlock()
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		etag = freshETag
+	} else {
+		// Pin file deletes strictly to the planned ETag; never refresh-and-retry a file ETag.
+		if remote.ETag != nil && *remote.ETag != "" {
+			if cur := node.ETag(); cur != nil && *cur != "" && *cur != *remote.ETag {
+				return fmt.Errorf("%w: remote file %s etag changed (%q -> %q)", models.ErrRemoteChanged, remote.RelPath, *remote.ETag, *cur)
+			}
+			etag = *remote.ETag
+		} else if cur := node.ETag(); cur != nil {
+			etag = *cur
+		}
+	}
+
+	doDelete := func(curETag string) error {
+		_, err := withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
+			if useTrash {
+				_, err := a.moveItemToTrash(ctx, node.DrivewsID(), curETag)
+				return struct{}{}, err
+			}
+			return struct{}{}, a.deleteItem(ctx, node.DrivewsID(), curETag)
+		})
+		return err
+	}
+
+	err := doDelete(etag)
+	if err != nil && remote.ItemType == models.ItemTypeFolder {
+		// Only retry with refreshed ETag for folders (and re-verify emptiness!).
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Code != "" {
+			if freshETag, rerr := refreshFolder(); errors.Is(rerr, os.ErrNotExist) {
+				err = nil
+			} else if rerr != nil {
+				err = rerr
+			} else if freshETag != "" && freshETag != etag {
+				err = doDelete(freshETag)
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}
 	a.cacheMu.Lock()
 	delete(a.nodeCache, remote.RelPath)
 	a.cacheMu.Unlock()
+	return nil
+}
+
+func checkDriveMutationItemsStatus(statusCode int, body []byte, parsed map[string]any) error {
+	items, ok := parsed["items"].([]any)
+	if !ok {
+		return nil
+	}
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		st, _ := m["status"].(string)
+		if st == "" || strings.EqualFold(st, "OK") || strings.EqualFold(st, "NOT_FOUND") {
+			continue
+		}
+		return &APIError{
+			StatusCode: statusCode,
+			Code:       st,
+			Reason:     fmt.Sprintf("iCloud drive mutation failed with item status %s", st),
+			Body:       body,
+		}
+	}
 	return nil
 }
 
@@ -1690,12 +1843,22 @@ func (a *DriveAdapter) moveItemToTrash(ctx context.Context, nodeID, etag string)
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
+	if topErr := checkJSONPayloadError(resp.StatusCode, body); topErr != nil {
+		return nil, topErr
+	}
 	var out map[string]any
-	_ = json.Unmarshal(body, &out)
+	if err := json.Unmarshal(body, &out); err == nil {
+		if itemErr := checkDriveMutationItemsStatus(resp.StatusCode, body, out); itemErr != nil {
+			return nil, itemErr
+		}
+	}
 	return out, nil
 }
 
@@ -1719,9 +1882,21 @@ func (a *DriveAdapter) deleteItem(ctx context.Context, nodeID, etag string) erro
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
+	}
+	if topErr := checkJSONPayloadError(resp.StatusCode, body); topErr != nil {
+		return topErr
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err == nil {
+		if itemErr := checkDriveMutationItemsStatus(resp.StatusCode, body, out); itemErr != nil {
+			return itemErr
+		}
 	}
 	return nil
 }

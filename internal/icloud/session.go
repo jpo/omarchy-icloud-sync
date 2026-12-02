@@ -56,27 +56,29 @@ type StoredCookie struct {
 
 // PersistedSession holds saved cookies and Apple auth headers/tokens on disk (0600).
 type PersistedSession struct {
-	AppleID  string            `json:"apple_id,omitempty"`
-	ClientID string            `json:"client_id"`
-	Data     map[string]string `json:"data"`
-	Cookies  []StoredCookie    `json:"cookies"`
+	AppleID    string            `json:"apple_id,omitempty"`
+	ClientID   string            `json:"client_id"`
+	Generation string            `json:"generation,omitempty"`
+	Data       map[string]string `json:"data"`
+	Cookies    []StoredCookie    `json:"cookies"`
 }
 
 // Session wraps a thread-safe http.Client with a persistent domain-aware cookie jar and Apple auth headers.
 type Session struct {
-	mu          sync.RWMutex
-	appleID     string
-	sessionDir  string
-	sessionPath string
-	legacyPath  string
-	clearGen    uint64
-	cleared     bool
-	homeURL     string
-	clientID    string
-	data        map[string]string
-	cookies     []StoredCookie
-	httpClient  *http.Client
-	noRedirHTTP *http.Client
+	mu             sync.RWMutex
+	appleID        string
+	sessionDir     string
+	sessionPath    string
+	clearGen       uint64
+	cleared        bool
+	hasPersisted   bool
+	generation     string
+	homeURL        string
+	clientID       string
+	data           map[string]string
+	cookies        []StoredCookie
+	httpClient     *http.Client
+	noRedirHTTP    *http.Client
 }
 
 var (
@@ -127,13 +129,6 @@ func SessionFilePath(sessionDir, appleID string) string {
 		sessionDir = config.GetSessionDir()
 	}
 	return filepath.Join(sessionDir, fmt.Sprintf("%s-%s.session.json", sanitizeAccountName(appleID), accountHashPrefix(appleID)))
-}
-
-func legacySessionFilePath(sessionDir, appleID string) string {
-	if sessionDir == "" {
-		sessionDir = config.GetSessionDir()
-	}
-	return filepath.Join(sessionDir, sanitizeAccountName(appleID)+".session.json")
 }
 
 // ClearSessionCache removes cached iCloud session files and invalidates any in-flight sessions for sessionDir.
@@ -187,8 +182,8 @@ func NewSession(appleID, sessionDir, homeURL string) (*Session, error) {
 		appleID:     strings.ToLower(strings.TrimSpace(appleID)),
 		sessionDir:  normDir,
 		sessionPath: SessionFilePath(sessionDir, appleID),
-		legacyPath:  legacySessionFilePath(sessionDir, appleID),
 		clearGen:    getSessionClearGen(normDir),
+		generation:  uuid.New().String(),
 		homeURL:     homeURL,
 		clientID:    strings.ToLower(uuid.New().String()),
 		data:        make(map[string]string),
@@ -206,14 +201,6 @@ func NewSession(appleID, sessionDir, homeURL string) (*Session, error) {
 
 func (s *Session) load() {
 	raw, err := os.ReadFile(s.sessionPath)
-	fromLegacy := false
-	if err != nil && errors.Is(err, os.ErrNotExist) && s.legacyPath != "" && s.legacyPath != s.sessionPath {
-		if legacyRaw, lerr := os.ReadFile(s.legacyPath); lerr == nil {
-			raw = legacyRaw
-			err = nil
-			fromLegacy = true
-		}
-	}
 	if err != nil {
 		return
 	}
@@ -221,24 +208,22 @@ func (s *Session) load() {
 	if err := json.Unmarshal(raw, &ps); err != nil {
 		return
 	}
-	// Never load a session file belonging to a different Apple ID.
+	// Never load a session file belonging to a different Apple ID (or missing attribution).
 	if ps.AppleID != "" && !strings.EqualFold(ps.AppleID, s.appleID) {
 		return
 	}
+	s.hasPersisted = true
 	if ps.ClientID != "" {
 		s.clientID = ps.ClientID
+	}
+	if ps.Generation != "" {
+		s.generation = ps.Generation
 	}
 	if ps.Data != nil {
 		s.data = ps.Data
 	}
 	if ps.Cookies != nil {
 		s.cookies = ps.Cookies
-	}
-	if fromLegacy {
-		// Migrate legacy single-account session file into the collision-safe hashed filename.
-		if err := s.saveLocked(); err == nil {
-			_ = os.Remove(s.legacyPath)
-		}
 	}
 }
 
@@ -247,16 +232,35 @@ func (s *Session) saveLocked() error {
 		s.cleared = true
 		return nil
 	}
-	// Also refuse to resurrect if the session directory was externally deleted (e.g., `icloud-sync logout` in another process).
+	// Refuse to resurrect if the session directory was externally deleted.
 	if _, err := os.Stat(filepath.Dir(s.sessionPath)); errors.Is(err, os.ErrNotExist) {
 		s.cleared = true
 		return nil
 	}
+	// Check on-disk session file to detect external logout or re-login by another process.
+	if diskRaw, err := os.ReadFile(s.sessionPath); err == nil {
+		var diskPS PersistedSession
+		if json.Unmarshal(diskRaw, &diskPS) == nil {
+			if diskPS.ClientID != "" && diskPS.ClientID != s.clientID {
+				s.cleared = true
+				return nil
+			}
+			if diskPS.Generation != "" && diskPS.Generation != s.generation {
+				s.cleared = true
+				return nil
+			}
+		}
+	} else if errors.Is(err, os.ErrNotExist) && s.hasPersisted {
+		// Our session file previously existed on disk and was removed externally (e.g. logout).
+		s.cleared = true
+		return nil
+	}
 	ps := PersistedSession{
-		AppleID:  s.appleID,
-		ClientID: s.clientID,
-		Data:     s.data,
-		Cookies:  s.cookies,
+		AppleID:    s.appleID,
+		ClientID:   s.clientID,
+		Generation: s.generation,
+		Data:       s.data,
+		Cookies:    s.cookies,
 	}
 	raw, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
@@ -271,6 +275,7 @@ func (s *Session) saveLocked() error {
 		return err
 	}
 	_ = os.Chmod(s.sessionPath, 0o600)
+	s.hasPersisted = true
 	return nil
 }
 

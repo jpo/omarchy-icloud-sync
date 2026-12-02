@@ -87,7 +87,13 @@ func actionSortKey(a models.SyncAction) sortKey {
 	switch a.Kind {
 	case models.ActionMkdirLocal, models.ActionMkdirRemote:
 		return sortKey{0, depth, a.RelPath}
-	case models.ActionConflictKeepBoth, models.ActionDownload, models.ActionUpload, models.ActionRecordOnly:
+	case models.ActionConflictKeepBoth:
+		if a.ItemType == models.ItemTypeFolder {
+			// Folder-creating type conflicts must sort before nested child mkdirs (phase 0, shallowest-first).
+			return sortKey{0, depth, a.RelPath}
+		}
+		return sortKey{1, depth, a.RelPath}
+	case models.ActionDownload, models.ActionUpload, models.ActionRecordOnly:
 		return sortKey{1, depth, a.RelPath}
 	case models.ActionDeleteLocal, models.ActionDeleteRemote:
 		// Delete files before folders at the same depth, deepest paths first.

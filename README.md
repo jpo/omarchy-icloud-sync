@@ -2,6 +2,8 @@
 
 Two-way **iCloud Drive** sync CLI and `systemd --user` background daemon for Linux, written in pure Go (single static binary, no CGO) and built with **Omarchy** in mind.
 
+> **Status: Public Beta (`v0.2.0`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
+
 ## Features
 
 - **Single static Go binary**: No Python runtime, virtualenv, or CGO required — pure-Go SQLite (`modernc.org/sqlite`), native RFC-5054 SHA-256 SRP-6a authentication, and `fsnotify` inotify watching.
@@ -10,31 +12,47 @@ Two-way **iCloud Drive** sync CLI and `systemd --user` background daemon for Lin
   - Conflicts default to `keep-both` (preserves your local copy as `<name>.conflict-<host>-<timestamp><ext>` and downloads the remote version).
   - Remote deletions move local files to the FreeDesktop Trash (`~/.local/share/Trash`) by default instead of hard-deleting them.
   - Files modified on one side and deleted on the other are preserved rather than destroyed.
+  - The SQLite baseline is bound to your canonical `local_dir` and `apple_id` so switching configs never triggers accidental deletions.
 - **Smallest-first streaming & checkpointed sync**: Scans and syncs smaller folders first, expands very large folders (`>= 500` files) by one level, skips empty and fingerprint-unchanged folders, and runs parallel transfers with per-subtree SQLite checkpoints.
 - **Local watcher + periodic remote poller**: Recursive `fsnotify` watcher debounces local filesystem edits and syncs quickly, while periodic remote polling keeps changes from Apple devices in sync without hammering Apple's rate limits.
-- **Omarchy / Linux desktop integration**:
+- **Linux / Omarchy desktop integration**:
   - Uses **1Password CLI (`op read`)** on-demand during `login`/`reauth` (never copies your Apple ID password into GNOME Keyring or plaintext config).
   - Background `sync` and `daemon` run **password-free** using only the cached trusted 2FA session in `~/.local/state/icloud-sync/session/` (`0700` dir, `0600` session file), so 1Password won't prompt you during background syncs.
   - Sends desktop notifications via `notify-send` when Apple requires 2FA re-authentication (~every 30 days), when conflicts occur, or on repeated errors.
   - Ships with `icloud-sync service install` to set up a `systemd --user` daemon.
 
-## Compatibility Notes (Migrating from v0.1 Python)
-
-- `~/.config/icloud-sync/config.toml`, `.icloudignore`, and `~/.local/state/icloud-sync/state.db` are **100% compatible** — no re-sync or reconfiguration needed.
-- Cached session cookies use a new atomic JSON format (`*.session.json`), so run `icloud-sync login` (or `icloud-sync reauth`) once after upgrading.
-
-## Important iCloud Requirements
+## Important iCloud Requirements & Known Limitations
 
 - **Web Access must be enabled**: Apple's iCloud web APIs require **"Access iCloud Data on the Web"** to be enabled in your Apple Account settings.
 - **Advanced Data Protection (ADP)**: If ADP is enabled on your Apple Account, Apple restricts web access to iCloud Drive unless you temporarily authorize web access from a trusted Apple device (which expires periodically).
 - **Primary Apple ID password + 2FA**: iCloud Drive web endpoints require your primary Apple ID password via SRP-6a + a 6-digit 2FA verification code (App-Specific Passwords do not work for iCloud Drive). Once you trust the session, it typically stays valid for ~30 days before Apple asks for a fresh 2FA code.
+- **Hardware security keys (FIDO2/WebAuthn)**: Not currently supported for Apple 2FA login (trusted-device 6-digit codes and `--sms` are supported).
+- **macOS bundle packages** (`.pages`, `.numbers`, `.key`, `.rtfd`): iCloud exposes packages as zipped archives via `package_token`; automatic unpacking/repacking as local directories is not yet implemented.
+- **Large file uploads**: Uploads use single-request multipart streaming rather than resumable chunked uploads. Files above `max_file_size_mb` (default `512`) are skipped safely.
+
+## Installation
+
+### Option 1: Prebuilt binary (GitHub Releases)
+
+Download the latest `linux-amd64` or `linux-arm64` archive from [GitHub Releases](https://github.com/jpo/icloud-sync/releases) and install `icloud-sync` to `~/.local/bin/icloud-sync`.
+
+### Option 2: `go install` (requires Go 1.26+)
+
+```bash
+go install github.com/jpo/icloud-sync/cmd/icloud-sync@latest
+```
+
+### Option 3: Build from source
+
+```bash
+git clone https://github.com/jpo/icloud-sync.git
+cd icloud-sync
+make install   # builds and installs to ~/.local/bin/icloud-sync
+```
 
 ## Quick Start
 
 ```bash
-# Build and install ~/.local/bin/icloud-sync
-make install
-
 # 1. Interactive configuration (~/.config/icloud-sync/config.toml)
 icloud-sync init
 
@@ -102,6 +120,11 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync status` | Show config, auth session age, tracked items, last sync, and service state |
 | `icloud-sync service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the `systemd --user` service |
 
+## Compatibility Notes (Migrating from v0.1 Python)
+
+- `~/.config/icloud-sync/config.toml`, `.icloudignore`, and `~/.local/state/icloud-sync/state.db` are **100% compatible** — no re-sync or reconfiguration needed.
+- Cached session cookies use a new atomic JSON format (`*.session.json`), so run `icloud-sync login` (or `icloud-sync reauth`) once after upgrading.
+
 ## Development
 
 ```bash
@@ -109,3 +132,7 @@ go test -race ./...
 go vet ./...
 make build
 ```
+
+## License
+
+[MIT](LICENSE)

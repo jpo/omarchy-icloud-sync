@@ -15,10 +15,12 @@ const (
 
 // Sentinel errors for error classification across engine, remote, daemon, and CLI.
 var (
-	ErrICloudSync   = errors.New("icloud-sync error")
-	ErrAuthRequired = fmt.Errorf("%w: authentication required", ErrICloudSync)
-	ErrSyncLocked   = fmt.Errorf("%w: another icloud-sync operation is already running", ErrICloudSync)
-	ErrRateLimited  = fmt.Errorf("%w: rate limited by Apple", ErrICloudSync)
+	ErrICloudSync           = errors.New("icloud-sync error")
+	ErrAuthRequired         = fmt.Errorf("%w: authentication required", ErrICloudSync)
+	ErrSyncLocked           = fmt.Errorf("%w: another icloud-sync operation is already running", ErrICloudSync)
+	ErrRateLimited          = fmt.Errorf("%w: rate limited by Apple", ErrICloudSync)
+	ErrRemoteFolderNotEmpty = fmt.Errorf("%w: remote folder not empty", ErrICloudSync)
+	ErrRemoteChanged        = fmt.Errorf("%w: remote item changed since scan", ErrICloudSync)
 )
 
 // AuthRequiredError wraps an error indicating 2FA/re-authentication is required.

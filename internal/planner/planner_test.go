@@ -204,3 +204,24 @@ func TestPlanSyncDetectsRapidSameSizeEdit(t *testing.T) {
 		t.Fatalf("expected upload on racy same-tick edit, got %+v", actionsB)
 	}
 }
+
+func TestPlanSyncParentConflictSortsBeforeNestedChildMkdir(t *testing.T) {
+	// Local has file "foo"; remote has folder "foo" and nested folder "foo/sub".
+	local := map[string]models.LocalItem{
+		"foo": {RelPath: "foo", ItemType: models.ItemTypeFile, Size: 5, Mtime: 100},
+	}
+	remote := map[string]models.RemoteItem{
+		"foo":     {RelPath: "foo", ItemType: models.ItemTypeFolder, RemoteID: "d1"},
+		"foo/sub": {RelPath: "foo/sub", ItemType: models.ItemTypeFolder, RemoteID: "d2"},
+	}
+	actions := planner.PlanSync(nil, local, remote, planner.Options{})
+	if len(actions) != 2 {
+		t.Fatalf("expected 2 actions, got %+v", actions)
+	}
+	if actions[0].RelPath != "foo" || actions[0].Kind != models.ActionConflictKeepBoth {
+		t.Fatalf("expected parent conflict 'foo' first, got %+v", actions)
+	}
+	if actions[1].RelPath != "foo/sub" || actions[1].Kind != models.ActionMkdirLocal {
+		t.Fatalf("expected child mkdir 'foo/sub' second, got %+v", actions)
+	}
+}

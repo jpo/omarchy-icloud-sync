@@ -464,7 +464,7 @@ func canonicalDirPath(dir string) string {
 	return abs
 }
 
-func (e *Engine) verifyBaselineBinding(localDir string, dryRun bool) error {
+func (e *Engine) verifyBaselineBinding(localDir string, hasBaseline bool, dryRun bool) error {
 	canonDir := canonicalDirPath(localDir)
 	appleID := strings.ToLower(strings.TrimSpace(e.Config.AppleID))
 
@@ -490,6 +490,36 @@ func (e *Engine) verifyBaselineBinding(localDir string, dryRun bool) error {
 		)
 	}
 
+	// Guard against missing/unmounted/empty local root when baseline already tracks items!
+	if hasBaseline {
+		info, statErr := os.Stat(localDir)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf(
+					"%w: local sync root %q does not exist while state database %s tracks existing files; refusing to recreate an empty directory and delete cloud files",
+					models.ErrICloudSync, localDir, e.State.DBPath,
+				)
+			}
+			return statErr
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, localDir)
+		}
+		// Upgrading an existing populated DB without sync_local_dir: never silently adopt an empty directory.
+		if !hasDir || recordedDir == "" {
+			entries, readErr := os.ReadDir(localDir)
+			if readErr != nil {
+				return readErr
+			}
+			if len(entries) == 0 {
+				return fmt.Errorf(
+					"%w: state database %s tracks existing files without a bound local_dir, refusing to bind to empty directory %q",
+					models.ErrICloudSync, e.State.DBPath, localDir,
+				)
+			}
+		}
+	}
+
 	if !dryRun {
 		if !hasDir || recordedDir == "" {
 			if err := e.State.SetMeta("sync_local_dir", canonDir); err != nil {
@@ -509,23 +539,34 @@ func (e *Engine) verifyBaselineBinding(localDir string, dryRun bool) error {
 func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncResult, error) {
 	startedAt := nowUnixFloat()
 	localDir := e.Config.LocalDir
-	if !opts.DryRun {
-		if err := os.MkdirAll(localDir, 0o755); err != nil {
-			return nil, err
-		}
-	}
-	if err := e.verifyBaselineBinding(localDir, opts.DryRun); err != nil {
-		return nil, err
-	}
-
-	pathFilter := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
 
 	baseline, err := e.State.GetAll()
 	if err != nil {
 		return nil, err
 	}
+
+	// Only auto-create localDir on a fresh baseline; if baseline already has tracked items,
+	// a missing localDir must fail loudly instead of recreating an empty root and deleting remote files.
+	if len(baseline) == 0 && !opts.DryRun {
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.verifyBaselineBinding(localDir, len(baseline) > 0, opts.DryRun); err != nil {
+		return nil, err
+	}
+
+	pathFilter := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
+	filterSig := pathFilter.Signature()
+	prevFilterSig, hasFilterSig, err := e.State.GetMeta("filter_signature")
+	if err != nil {
+		return nil, err
+	}
+	filterChanged := !hasFilterSig || prevFilterSig != filterSig
+	effectiveFullScan := opts.FullScan || filterChanged
+
 	var folderCache map[string]state.FolderFingerprint
-	if !opts.FullScan {
+	if !effectiveFullScan {
 		folderCache, err = e.State.GetFolderCache()
 		if err != nil {
 			return nil, err
@@ -543,7 +584,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	}
 
 	if streaming, ok := e.Remote.(StreamingDriveBackend); ok {
-		return e.runStreamingSync(ctx, streaming, startedAt, localDir, pathFilter, baseline, localItems, folderCache, opts)
+		return e.runStreamingSync(ctx, streaming, startedAt, localDir, pathFilter, filterSig, baseline, localItems, folderCache, effectiveFullScan, opts)
 	}
 
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
@@ -583,8 +624,14 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		return result, nil
 	}
 
-	e.executePlan(ctx, actions, localDir, result, opts.Progress)
-	e.updateFolderCache(remoteItems, result, opts.FullScan || len(folderCache) == 0)
+	if err := e.executePlan(ctx, actions, baseline, localDir, result, opts.Progress); err != nil {
+		e.recordRunSummary(startedAt, result)
+		return result, err
+	}
+	e.updateFolderCache(remoteItems, result, effectiveFullScan || len(folderCache) == 0)
+	if len(result.Errors) == 0 {
+		_ = e.State.SetMeta("filter_signature", filterSig)
+	}
 	e.recordRunSummary(startedAt, result)
 	return result, nil
 }
@@ -602,9 +649,11 @@ func (e *Engine) runStreamingSync(
 	startedAt float64,
 	localDir string,
 	pathFilter *ignore.PathFilter,
+	filterSig string,
 	baseline map[string]state.SyncRecord,
 	localItems map[string]models.LocalItem,
 	folderCache map[string]state.FolderFingerprint,
+	effectiveFullScan bool,
 	opts SyncOptions,
 ) (*models.SyncResult, error) {
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
@@ -676,7 +725,10 @@ func (e *Engine) runStreamingSync(
 		})
 		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
 		if !opts.DryRun && len(rootActions) > 0 {
-			e.executePlan(ctx, rootActions, localDir, result, opts.Progress)
+			if err := e.executePlan(ctx, rootActions, baseline, localDir, result, opts.Progress); err != nil {
+				e.recordRunSummary(startedAt, result)
+				return result, err
+			}
 		}
 	}
 
@@ -702,7 +754,11 @@ func (e *Engine) runStreamingSync(
 		cachedFP, hasCached := folderCache[folderName]
 		isUnchangedCached := rem != nil && hasCached && FolderFingerprintMatches(*rem, cachedFP)
 
-		if rem != nil && estFiles >= ExpandSubtreeThreshold && !isUnchangedCached {
+		_, existsLocally := localItems[folderName]
+		_, inBaseline := baseline[folderName]
+		// Never expand a huge folder that was deleted locally (inBaseline && !existsLocally),
+		// because planning the parent alone before listing children would prematurely delete the parent.
+		if rem != nil && estFiles >= ExpandSubtreeThreshold && !isUnchangedCached && (existsLocally || !inBaseline) {
 			expandedParents[folderName] = *rem
 
 			parentBase := map[string]state.SyncRecord{}
@@ -719,7 +775,10 @@ func (e *Engine) runStreamingSync(
 			})
 			result.ActionsPlanned = append(result.ActionsPlanned, parentActions...)
 			if !opts.DryRun && len(parentActions) > 0 {
-				e.executePlan(ctx, parentActions, localDir, result, opts.Progress)
+				if err := e.executePlan(ctx, parentActions, baseline, localDir, result, opts.Progress); err != nil {
+					e.recordRunSummary(startedAt, result)
+					return result, err
+				}
 			}
 
 			directChildren, err := streaming.ListDirectChildren(ctx, folderName, pathFilter)
@@ -778,7 +837,10 @@ func (e *Engine) runStreamingSync(
 				})
 				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
 				if !opts.DryRun && len(dfActions) > 0 {
-					e.executePlan(ctx, dfActions, localDir, result, opts.Progress)
+					if err := e.executePlan(ctx, dfActions, baseline, localDir, result, opts.Progress); err != nil {
+						e.recordRunSummary(startedAt, result)
+						return result, err
+					}
 				}
 			}
 
@@ -901,8 +963,12 @@ func (e *Engine) runStreamingSync(
 		}
 		if !opts.DryRun {
 			if len(subActions) > 0 {
-				e.executePlan(ctx, subActions, localDir, unitResult, opts.Progress)
+				execErr := e.executePlan(ctx, subActions, baseline, localDir, unitResult, opts.Progress)
 				result.Merge(unitResult)
+				if execErr != nil {
+					e.recordRunSummary(startedAt, result)
+					return result, execErr
+				}
 			}
 			e.checkpointSubtreeCache(subRemote, unitResult)
 		}
@@ -921,8 +987,11 @@ func (e *Engine) runStreamingSync(
 	}
 	_ = e.State.PruneFolderCache(allRemoteFolders)
 
-	if (opts.FullScan || len(folderCache) == 0) && len(result.Errors) == 0 {
+	if (effectiveFullScan || len(folderCache) == 0) && len(result.Errors) == 0 {
 		_, _ = e.State.RecordFullScanTime()
+	}
+	if len(result.Errors) == 0 {
+		_ = e.State.SetMeta("filter_signature", filterSig)
 	}
 
 	e.recordRunSummary(startedAt, result)
@@ -940,10 +1009,11 @@ type transferOutcome struct {
 func (e *Engine) executePlan(
 	ctx context.Context,
 	actions []models.SyncAction,
+	baseline map[string]state.SyncRecord,
 	localDir string,
 	result *models.SyncResult,
 	progress *SyncProgress,
-) {
+) error {
 	maxBytes := e.Config.MaxFileSizeBytes()
 	total := len(actions)
 	completed := 0
@@ -963,12 +1033,18 @@ func (e *Engine) executePlan(
 
 	// Phase 1: Create parent directories sequentially shallowest-first.
 	for _, action := range phaseMkdirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		completed++
 		if progress != nil && progress.OnActionStart != nil {
 			progress.OnActionStart(completed, total, action)
 		}
-		err := e.executeAction(ctx, action, localDir, maxBytes, result)
+		err := e.executeAction(ctx, action, baseline, localDir, maxBytes, result)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
 			result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
 		}
@@ -984,12 +1060,18 @@ func (e *Engine) executePlan(
 	}
 	if workers == 1 || len(phaseTransfers) <= 1 {
 		for _, action := range phaseTransfers {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			completed++
 			if progress != nil && progress.OnActionStart != nil {
 				progress.OnActionStart(completed, total, action)
 			}
 			outcome, err := e.runTransferIO(ctx, action, localDir, maxBytes)
 			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
 				result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
 			} else {
@@ -1013,6 +1095,9 @@ func (e *Engine) executePlan(
 			go func() {
 				defer wg.Done()
 				for act := range jobs {
+					if ctx.Err() != nil {
+						continue
+					}
 					out, err := e.runTransferIO(ctx, act, localDir, maxBytes)
 					results <- jobResult{action: act, outcome: out, err: err}
 				}
@@ -1022,11 +1107,17 @@ func (e *Engine) executePlan(
 		go func() {
 			started := completed
 			for _, act := range phaseTransfers {
+				if ctx.Err() != nil {
+					break
+				}
 				started++
 				if progress != nil && progress.OnActionStart != nil {
 					progress.OnActionStart(started, total, act)
 				}
-				jobs <- act
+				select {
+				case jobs <- act:
+				case <-ctx.Done():
+				}
 			}
 			close(jobs)
 			wg.Wait()
@@ -1044,6 +1135,9 @@ func (e *Engine) executePlan(
 			if progress != nil && progress.OnActionDone != nil {
 				progress.OnActionDone(completed, total, jr.action, jr.err)
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -1081,6 +1175,9 @@ func (e *Engine) executePlan(
 	}
 
 	for _, action := range phaseDeletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		completed++
 		if progress != nil && progress.OnActionStart != nil {
 			progress.OnActionStart(completed, total, action)
@@ -1098,8 +1195,11 @@ func (e *Engine) executePlan(
 				continue
 			}
 		}
-		err := e.executeAction(ctx, action, localDir, maxBytes, result)
+		err := e.executeAction(ctx, action, baseline, localDir, maxBytes, result)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
 			result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
 			markAncestors(action.RelPath)
@@ -1108,6 +1208,7 @@ func (e *Engine) executePlan(
 			progress.OnActionDone(completed, total, action, err)
 		}
 	}
+	return ctx.Err()
 }
 
 func (e *Engine) runTransferIO(
@@ -1135,6 +1236,31 @@ func (e *Engine) runTransferIO(
 		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
 			return transferOutcome{}, err
 		}
+		// Guard against overwriting a file created or edited locally after the scan!
+		var conflictRec *models.ConflictRecord
+		if info, statErr := os.Lstat(localPath); statErr == nil {
+			shouldPreserve := false
+			if action.LocalItem == nil {
+				// File did not exist at scan time, but appeared locally before download ran.
+				shouldPreserve = true
+			} else if !info.IsDir() {
+				curMtime := float64(info.ModTime().UnixNano()) / 1e9
+				if info.Size() != action.LocalItem.Size || math.Abs(curMtime-action.LocalItem.Mtime) > planner.LocalMtimeToleranceSeconds {
+					shouldPreserve = true
+				}
+			}
+			if shouldPreserve {
+				conflictPath := MakeConflictPath(localPath)
+				if err := movePath(localPath, conflictPath); err != nil {
+					return transferOutcome{}, err
+				}
+				conflictRel := ""
+				if r, err := filepath.Rel(localDir, conflictPath); err == nil {
+					conflictRel = filepath.ToSlash(r)
+				}
+				conflictRec = &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel}
+			}
+		}
 		if err := e.Remote.DownloadFile(ctx, *action.RemoteItem, localPath); err != nil {
 			return transferOutcome{}, err
 		}
@@ -1151,6 +1277,9 @@ func (e *Engine) runTransferIO(
 			return transferOutcome{}, err
 		}
 		rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, st, &sha)
+		if conflictRec != nil {
+			return transferOutcome{record: &rec, conflict: conflictRec}, nil
+		}
 		return transferOutcome{record: &rec, downloaded: relPath}, nil
 
 	case models.ActionUpload:
@@ -1277,6 +1406,7 @@ func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.S
 func (e *Engine) executeAction(
 	ctx context.Context,
 	action models.SyncAction,
+	baseline map[string]state.SyncRecord,
 	localDir string,
 	maxBytes *int64,
 	result *models.SyncResult,
@@ -1339,13 +1469,23 @@ func (e *Engine) executeAction(
 					return err
 				}
 			} else {
-				// Revalidate file against the scan snapshot so edits made after scan are never deleted.
+				// Revalidate file against both scan snapshot AND baseline SHA-256 so even a
+				// same-size, preserved-mtime edit made after scan is never deleted.
 				if action.LocalItem != nil {
 					curMtime := float64(info.ModTime().UnixNano()) / 1e9
 					if info.Size() != action.LocalItem.Size || math.Abs(curMtime-action.LocalItem.Mtime) > planner.LocalMtimeToleranceSeconds {
 						result.Skipped = append(result.Skipped, models.ItemNote{
 							RelPath: relPath,
 							Message: "local file modified after scan; skipping delete",
+						})
+						return nil
+					}
+				}
+				if baseRec, ok := baseline[relPath]; ok && baseRec.LocalSHA256 != nil && *baseRec.LocalSHA256 != "" {
+					if curSHA, shaErr := ComputeSHA256(localPath); shaErr == nil && curSHA != *baseRec.LocalSHA256 {
+						result.Skipped = append(result.Skipped, models.ItemNote{
+							RelPath: relPath,
+							Message: "local file content hash changed after scan; skipping delete",
 						})
 						return nil
 					}
@@ -1371,6 +1511,13 @@ func (e *Engine) executeAction(
 		}
 		useTrash := e.Config.DeletePolicy == config.DeleteTrash
 		if err := e.Remote.Delete(ctx, *action.RemoteItem, useTrash); err != nil {
+			if errors.Is(err, models.ErrRemoteFolderNotEmpty) || errors.Is(err, models.ErrRemoteChanged) {
+				result.Skipped = append(result.Skipped, models.ItemNote{
+					RelPath: relPath,
+					Message: err.Error(),
+				})
+				return nil
+			}
 			return err
 		}
 		if err := e.State.Delete(relPath); err != nil {
