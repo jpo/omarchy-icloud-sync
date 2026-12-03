@@ -79,6 +79,39 @@ func TestFromLocalDirErrorsOnUnreadableIcloudIgnore(t *testing.T) {
 	}
 }
 
+func TestFromLocalDirErrorsOnDanglingSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "sync")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(tmp, "rules.txt")
+	if err := os.WriteFile(target, []byte("private.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	igPath := filepath.Join(dir, ".icloudignore")
+	if err := os.Symlink(target, igPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid symlink should load rules normally.
+	f, err := ignore.FromLocalDir(dir, nil, nil)
+	if err != nil {
+		t.Fatalf("FromLocalDir failed on valid symlink: %v", err)
+	}
+	if !f.IsIgnored("private.txt") {
+		t.Fatal("expected private.txt to be ignored via valid .icloudignore symlink")
+	}
+
+	// Rename target so .icloudignore becomes a dangling symlink -> must fail closed!
+	if err := os.Rename(target, filepath.Join(tmp, "rules-renamed.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ignore.FromLocalDir(dir, nil, nil); err == nil {
+		t.Fatal("expected error when .icloudignore is a dangling symlink")
+	}
+}
+
 func TestPathFilterUTF8AndInvalidBracketDoesNotPanic(t *testing.T) {
 	f := ignore.New([]string{"café", "résumé-*.pdf", "[z-a]"}, nil)
 	if !f.IsIgnored("café") {

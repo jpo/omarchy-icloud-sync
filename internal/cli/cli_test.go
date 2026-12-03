@@ -147,3 +147,14 @@ func TestInitFailsClosedWhenStateDBUnreadable(t *testing.T) {
 		t.Fatalf("init recreated missing local_dir despite unreadable state.db: %v", statErr)
 	}
 }
+
+func TestSyncCmdExposesRebindRootFlag(t *testing.T) {
+	cmd := cli.NewRootCmd()
+	syncCmd, _, err := cmd.Find([]string{"sync"})
+	if err != nil {
+		t.Fatalf("failed to find sync subcommand: %v", err)
+	}
+	if syncCmd.Flags().Lookup("rebind-root") == nil {
+		t.Fatal("expected sync command to expose --rebind-root flag")
+	}
+}

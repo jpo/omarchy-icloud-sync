@@ -41,19 +41,23 @@ func New(ignorePatterns, includeFolders []string) *PathFilter {
 }
 
 // FromLocalDir builds a PathFilter combining config patterns and an optional .icloudignore file.
-// A missing .icloudignore is treated as optional; any other read error (e.g. EACCES, EIO) is returned
-// so sync never silently uploads files that .icloudignore intended to exclude.
+// A missing .icloudignore is treated as optional; any other stat/read error (including a dangling
+// symlink, EACCES, or EIO) is returned so sync never silently uploads files that .icloudignore
+// intended to exclude.
 func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) (*PathFilter, error) {
 	patterns := make([]string, 0, len(ignorePatterns)+8)
 	patterns = append(patterns, ignorePatterns...)
 
 	ignoreFile := filepath.Join(localDir, ".icloudignore")
-	data, err := os.ReadFile(ignoreFile)
-	if err != nil {
+	if _, err := os.Lstat(ignoreFile); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("failed to read %s: %w", ignoreFile, err)
+			return nil, fmt.Errorf("failed to stat %s: %w", ignoreFile, err)
 		}
 	} else {
+		data, err := os.ReadFile(ignoreFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read %s: %w", ignoreFile, err)
+		}
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
 			if line != "" && !strings.HasPrefix(line, "#") {

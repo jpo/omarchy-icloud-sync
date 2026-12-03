@@ -20,9 +20,30 @@ type HashFunc func(local *models.LocalItem) (string, error)
 
 // Options configures 3-way sync planning.
 type Options struct {
-	ConflictPolicy config.ConflictPolicy
-	DeletePolicy   config.DeletePolicy
-	HashFn         HashFunc
+	ConflictPolicy  config.ConflictPolicy
+	DeletePolicy    config.DeletePolicy
+	HashFn          HashFunc
+	SkippedSymlinks map[string]struct{}
+}
+
+func isUnderAnyPath(relPath string, prefixes map[string]struct{}) bool {
+	if len(prefixes) == 0 {
+		return false
+	}
+	if _, ok := prefixes[relPath]; ok {
+		return true
+	}
+	for cur := relPath; ; {
+		idx := strings.LastIndexByte(cur, '/')
+		if idx <= 0 {
+			break
+		}
+		cur = cur[:idx]
+		if _, ok := prefixes[cur]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func localChanged(local *models.LocalItem, base state.SyncRecord, hashFn HashFunc) bool {
@@ -232,8 +253,9 @@ func PlanSync(
 				} else if local.ItemType == models.ItemTypeFile && remote.ItemType == models.ItemTypeFile {
 					// Remote listings do not expose a content hash, so equal size + close mtime cannot
 					// prove identical contents on initial sync. Route through the configured conflict
-					// policy; keep-both verifies exact SHA-256 against the staged download and deduplicates
-					// without creating a conflict copy if bytes actually match.
+					// policy; keep-both and prefer-local verify exact SHA-256 against a staged download
+					// and deduplicate without creating a conflict copy or replacing the cloud document
+					// if bytes actually match.
 					actions = append(actions, resolveFileConflict(
 						relPath, local, remote, opts.ConflictPolicy,
 						"both sides have untracked file; content verification required",
@@ -286,7 +308,7 @@ func PlanSync(
 					Reason:     "deleted locally but modified remotely; preserving remote",
 					RemoteItem: remote,
 				})
-			} else if opts.DeletePolicy != config.DeleteIgnore && !remote.IsAppLibrary {
+			} else if opts.DeletePolicy != config.DeleteIgnore && !remote.IsAppLibrary && !isUnderAnyPath(relPath, opts.SkippedSymlinks) {
 				actions = append(actions, models.SyncAction{
 					Kind:       models.ActionDeleteRemote,
 					RelPath:    relPath,

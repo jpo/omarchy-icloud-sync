@@ -752,6 +752,7 @@ func newSyncCmd() *cobra.Command {
 	var (
 		dryRun     bool
 		fullScan   bool
+		rebindRoot bool
 		quiet      bool
 		verbose    bool
 		configPath string
@@ -898,9 +899,10 @@ func newSyncCmd() *cobra.Command {
 
 			eng := engine.New(cfg, store, adapter)
 			result, err := eng.RunSync(cmd.Context(), engine.SyncOptions{
-				DryRun:   dryRun,
-				FullScan: fullScan,
-				Progress: prog,
+				DryRun:     dryRun,
+				FullScan:   fullScan,
+				RebindRoot: rebindRoot,
+				Progress:   prog,
 			})
 			clearLine()
 			if err != nil {
@@ -953,6 +955,7 @@ func newSyncCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "Preview changes without applying")
 	cmd.Flags().BoolVar(&fullScan, "full", false, "Force full deep remote scan (ignore cached folder stats)")
+	cmd.Flags().BoolVar(&rebindRoot, "rebind-root", false, "Explicitly bind the existing local_dir identity to state.db while preserving baseline and pending edits")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress live progress display")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Verbose debug logging")
 	cmd.Flags().StringVar(&configPath, "config", "", "Custom config path")

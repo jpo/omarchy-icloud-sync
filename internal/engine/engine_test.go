@@ -1773,3 +1773,420 @@ func TestFailedStateUpsertReportsErrorInsteadOfSuccess(t *testing.T) {
 		t.Fatalf("expected Upsert failure to be recorded in Errors, got none: %+v", res)
 	}
 }
+
+func TestMidRunRootSwapBeforeScanAndBeforeDeleteAbortsWithoutCloudDeletion(t *testing.T) {
+	// Case A: Root replaced with an empty directory right after verifyBaselineBinding (during OnPhase("scan_local")).
+	t.Run("swap_before_scan", func(t *testing.T) {
+		tmp := t.TempDir()
+		localDir := filepath.Join(tmp, "iCloud")
+		dbPath := filepath.Join(tmp, "state.db")
+
+		rem := newFakeRemote()
+		rem.addFile("important.txt", []byte("keep-me"))
+
+		st, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		cfg := config.DefaultConfig()
+		cfg.LocalDir = localDir
+		cfg.DeletePolicy = config.DeleteHard
+		eng := engine.New(cfg, st, rem)
+		if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		swapped := false
+		_, err = eng.RunSync(context.Background(), engine.SyncOptions{
+			Progress: &engine.SyncProgress{
+				OnPhase: func(phase string) {
+					if phase == "scan_local" && !swapped {
+						swapped = true
+						_ = os.Rename(localDir, filepath.Join(tmp, "iCloud-real"))
+						_ = os.MkdirAll(localDir, 0o755)
+					}
+				},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected RunSync to abort when sync root was swapped before scan_local")
+		}
+		if _, ok := rem.files["important.txt"]; !ok {
+			t.Fatal("cloud file important.txt was deleted after mid-run root swap!")
+		}
+	})
+
+	// Case B: Root replaced with an empty directory right before executing ActionDeleteRemote.
+	t.Run("swap_before_delete_remote", func(t *testing.T) {
+		tmp := t.TempDir()
+		localDir := filepath.Join(tmp, "iCloud")
+		dbPath := filepath.Join(tmp, "state.db")
+
+		rem := newFakeRemote()
+		rem.addFile("a.txt", []byte("aaa"))
+		rem.addFile("b.txt", []byte("bbb"))
+
+		st, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		cfg := config.DefaultConfig()
+		cfg.LocalDir = localDir
+		cfg.DeletePolicy = config.DeleteHard
+		eng := engine.New(cfg, st, rem)
+		if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Legitimately remove local files so ActionDeleteRemote is planned.
+		_ = os.Remove(filepath.Join(localDir, "a.txt"))
+		_ = os.Remove(filepath.Join(localDir, "b.txt"))
+
+		swapped := false
+		_, err = eng.RunSync(context.Background(), engine.SyncOptions{
+			Progress: &engine.SyncProgress{
+				OnActionStart: func(_, _ int, action models.SyncAction) {
+					if action.Kind == models.ActionDeleteRemote && !swapped {
+						swapped = true
+						_ = os.Rename(localDir, filepath.Join(tmp, "iCloud-real"))
+						_ = os.MkdirAll(localDir, 0o755)
+					}
+				},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected RunSync to abort when sync root was swapped before ActionDeleteRemote")
+		}
+		if _, ok := rem.files["a.txt"]; !ok {
+			t.Fatal("a.txt was deleted remotely after root identity changed!")
+		}
+		if _, ok := rem.files["b.txt"]; !ok {
+			t.Fatal("b.txt was deleted remotely after root identity changed!")
+		}
+	})
+}
+
+func TestReplacingTrackedDirectoryWithSymlinkDoesNotDeleteCloudSubtree(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("docs", 1, 13)
+	rem.addFile("docs/note.txt", []byte("precious-note"))
+	rem.addFile("single.txt", []byte("single-file"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move tracked directory "docs" outside the sync root and place a symlink at localDir/docs.
+	movedDocs := filepath.Join(tmp, "external-docs")
+	if err := os.Rename(filepath.Join(localDir, "docs"), movedDocs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(movedDocs, filepath.Join(localDir, "docs")); err != nil {
+		t.Fatal(err)
+	}
+	// Also replace a tracked file with a symlink.
+	movedSingle := filepath.Join(tmp, "external-single.txt")
+	if err := os.Rename(filepath.Join(localDir, "single.txt"), movedSingle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(movedSingle, filepath.Join(localDir, "single.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run must not plan any remote deletions for docs, docs/note.txt, or single.txt.
+	dryRes, err := eng.RunSync(context.Background(), engine.SyncOptions{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, act := range dryRes.ActionsPlanned {
+		if act.Kind == models.ActionDeleteRemote {
+			t.Fatalf("dry-run planned unexpected remote deletion under symlink: %+v", act)
+		}
+	}
+
+	// Live sync must not delete anything remotely and should record skipped notes.
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.DeletedRemote) != 0 {
+		t.Fatalf("expected no remote deletions when tracked paths became symlinks, got %v", res.DeletedRemote)
+	}
+	if _, ok := rem.folders["docs"]; !ok {
+		t.Fatal("remote folder docs was deleted!")
+	}
+	if string(rem.files["docs/note.txt"]) != "precious-note" {
+		t.Fatalf("remote file docs/note.txt was deleted or altered: %q", rem.files["docs/note.txt"])
+	}
+	if string(rem.files["single.txt"]) != "single-file" {
+		t.Fatalf("remote file single.txt was deleted or altered: %q", rem.files["single.txt"])
+	}
+	if len(res.Skipped) < 2 {
+		t.Fatalf("expected skipped notes for symlinked tracked paths, got %+v", res.Skipped)
+	}
+}
+
+func TestSyncFailsOnDanglingIcloudIgnoreSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "private.txt"), []byte("top-secret"), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir, "public.txt"), []byte("hello"), 0o644)
+
+	rulesTarget := filepath.Join(tmp, "ignore-rules")
+	_ = os.WriteFile(rulesTarget, []byte("private.txt\n"), 0o644)
+	if err := os.Symlink(rulesTarget, filepath.Join(localDir, ".icloudignore")); err != nil {
+		t.Fatal(err)
+	}
+
+	rem := newFakeRemote()
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	// First sync: symlink is valid, private.txt excluded, public.txt uploaded.
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, uploaded := rem.files["private.txt"]; uploaded {
+		t.Fatal("private.txt should have been excluded by .icloudignore symlink")
+	}
+	if _, uploaded := rem.files["public.txt"]; !uploaded {
+		t.Fatal("public.txt should have been uploaded")
+	}
+
+	// Rename rules target so .icloudignore becomes a dangling symlink.
+	if err := os.Rename(rulesTarget, filepath.Join(tmp, "ignore-rules-moved")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Next sync must fail and NOT upload private.txt!
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected sync to fail when .icloudignore is a dangling symlink")
+	}
+	if _, uploaded := rem.files["private.txt"]; uploaded {
+		t.Fatal("private.txt was uploaded while .icloudignore was a dangling symlink!")
+	}
+}
+
+type uploadTrackingRemote struct {
+	*fakeRemote
+	uploads []string
+}
+
+func (r *uploadTrackingRemote) UploadFile(ctx context.Context, relPath string, localPath string, existing *models.RemoteItem) (models.RemoteItem, error) {
+	r.uploads = append(r.uploads, relPath)
+	return r.fakeRemote.UploadFile(ctx, relPath, localPath, existing)
+}
+
+func TestPreferLocalInitialSyncDoesNotReplaceIdenticalCloudFile(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+
+	ts := time.Unix(1700000000, 0)
+	samePath := filepath.Join(localDir, "same.txt")
+	diffPath := filepath.Join(localDir, "diff.txt")
+	_ = os.WriteFile(samePath, []byte("identical"), 0o644)
+	_ = os.Chtimes(samePath, ts, ts)
+	_ = os.WriteFile(diffPath, []byte("local"), 0o644)
+	_ = os.Chtimes(diffPath, ts, ts)
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("same.txt", []byte("identical"))
+	baseRem.addFile("diff.txt", []byte("cloud"))
+	origSameID := "file-same.txt"
+	rem := &uploadTrackingRemote{fakeRemote: baseRem}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictPreferLocal
+	eng := engine.New(cfg, st, rem)
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// same.txt must NOT trigger UploadFile and must keep its original remote ID in baseline.
+	for _, up := range rem.uploads {
+		if up == "same.txt" {
+			t.Fatalf("prefer-local uploaded identical cloud file same.txt unnecessarily (uploads=%v)", rem.uploads)
+		}
+	}
+	if len(res.Uploaded) != 1 || res.Uploaded[0] != "diff.txt" {
+		t.Fatalf("expected only diff.txt to be uploaded, got %v", res.Uploaded)
+	}
+	if string(baseRem.files["diff.txt"]) != "local" {
+		t.Fatalf("expected diff.txt to be replaced by local content, got %q", baseRem.files["diff.txt"])
+	}
+	all, err := st.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := all["same.txt"]
+	if !ok {
+		t.Fatal("same.txt missing from baseline")
+	}
+	if rec.RemoteID == nil || *rec.RemoteID != origSameID {
+		t.Fatalf("same.txt remote ID changed: got %v want %q", rec.RemoteID, origSameID)
+	}
+
+	// Second sync should be a clean no-op.
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.ActionsPlanned) != 0 {
+		t.Fatalf("expected clean no-op on second sync, got %+v", res2.ActionsPlanned)
+	}
+}
+
+func TestLegacyMigrationWithEditedOnlyFileRecoversViaRebindRoot(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("only.txt", []byte("v1-original"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.AppleID = "alice@icloud.com"
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an upgraded DB from the previous version that lacks sync_local_dir_id.
+	if err := st.DeleteMeta("sync_local_dir_id"); err != nil {
+		t.Fatal(err)
+	}
+
+	// User edits their only tracked file locally before the first sync after upgrade.
+	if err := os.WriteFile(filepath.Join(localDir, "only.txt"), []byte("v2-user-edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default sync rejects because no unmodified baseline file proves root identity.
+	_, err = eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err == nil {
+		t.Fatal("expected default migration sync to fail when the only tracked file was modified")
+	}
+	if !strings.Contains(err.Error(), "--rebind-root") {
+		t.Fatalf("expected error to suggest --rebind-root recovery, got: %v", err)
+	}
+
+	// RebindRoot still enforces Apple ID matching!
+	wrongCfg := cfg
+	wrongCfg.AppleID = "other@icloud.com"
+	if _, err := engine.New(wrongCfg, st, rem).RunSync(context.Background(), engine.SyncOptions{RebindRoot: true}); err == nil {
+		t.Fatal("RebindRoot must still reject Apple ID mismatch")
+	}
+
+	// RebindRoot binds the current root while preserving the baseline and uploading the pending edit cleanly.
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{RebindRoot: true})
+	if err != nil {
+		t.Fatalf("RebindRoot sync failed: %v", err)
+	}
+	if len(res.Conflicts) != 0 {
+		t.Fatalf("expected clean upload without conflicts, got conflicts=%+v", res.Conflicts)
+	}
+	if len(res.Uploaded) != 1 || res.Uploaded[0] != "only.txt" {
+		t.Fatalf("expected only.txt edit to upload, got uploaded=%v", res.Uploaded)
+	}
+	if string(rem.files["only.txt"]) != "v2-user-edit" {
+		t.Fatalf("remote only.txt not updated: %q", rem.files["only.txt"])
+	}
+
+	// Subsequent normal sync (without RebindRoot) must now succeed!
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatalf("subsequent normal sync failed after RebindRoot: %v", err)
+	}
+}
+
+func TestRecreatedEmptyRootPersistsNewIdentityBeforePopulatingBaseline(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	// Run 1: empty drive synced -> records initial sync_local_dir_id with empty baseline.
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	oldID, ok, err := st.GetMeta("sync_local_dir_id")
+	if err != nil || !ok || oldID == "" {
+		t.Fatalf("expected sync_local_dir_id to be recorded, got %q ok=%v err=%v", oldID, ok, err)
+	}
+
+	// Recreate the empty local sync root with a brand-new inode and add a remote file.
+	if err := os.Rename(localDir, filepath.Join(tmp, "iCloud-old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rem.addFile("hello.txt", []byte("from-cloud"))
+
+	// Run 2: downloads hello.txt AND persists the new sync_local_dir_id before populating baseline.
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if len(res2.Downloaded) != 1 || res2.Downloaded[0] != "hello.txt" {
+		t.Fatalf("expected hello.txt to download in Run 2, got %+v", res2)
+	}
+
+	// Run 3: baseline is now populated; root identity MUST match and succeed cleanly!
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatalf("Run 3 rejected recreated root after empty-drive sync: %v", err)
+	}
+}

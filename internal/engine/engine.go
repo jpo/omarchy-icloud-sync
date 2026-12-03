@@ -253,16 +253,22 @@ func ComputeSHA256(path string) (string, error) {
 // It resolves a symlinked sync root and fails loudly on unreadable directories
 // so an incomplete local scan never triggers false remote deletions.
 func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]models.LocalItem, error) {
+	items, _, err := scanLocalTreeWithSymlinks(localDir, pathFilter)
+	return items, err
+}
+
+func scanLocalTreeWithSymlinks(localDir string, pathFilter *ignore.PathFilter) (map[string]models.LocalItem, map[string]struct{}, error) {
 	items := make(map[string]models.LocalItem)
+	skippedSymlinks := make(map[string]struct{})
 	info, err := os.Stat(localDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return items, nil
+			return items, skippedSymlinks, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("local sync root %q is not a directory", localDir)
+		return nil, nil, fmt.Errorf("local sync root %q is not a directory", localDir)
 	}
 
 	walkRoot := localDir
@@ -292,17 +298,18 @@ func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]m
 		if p == walkRoot {
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
 		relOS, err := filepath.Rel(walkRoot, p)
 		if err != nil {
 			return err
 		}
 		rel := filepath.ToSlash(relOS)
+		if d.Type()&os.ModeSymlink != 0 {
+			skippedSymlinks[rel] = struct{}{}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			if !pathFilter.ShouldSync(rel, true) {
 				return filepath.SkipDir
@@ -345,7 +352,34 @@ func ScanLocalTree(localDir string, pathFilter *ignore.PathFilter) (map[string]m
 		}
 		return nil
 	})
-	return items, err
+	return items, skippedSymlinks, err
+}
+
+func recordSkippedBaselineSymlinks(baseline map[string]state.SyncRecord, skippedSymlinks map[string]struct{}, result *models.SyncResult) {
+	if len(skippedSymlinks) == 0 || len(baseline) == 0 || result == nil {
+		return
+	}
+	var shadowed []string
+	for sym := range skippedSymlinks {
+		if _, ok := baseline[sym]; ok {
+			shadowed = append(shadowed, sym)
+			continue
+		}
+		prefix := sym + "/"
+		for rel := range baseline {
+			if strings.HasPrefix(rel, prefix) {
+				shadowed = append(shadowed, sym)
+				break
+			}
+		}
+	}
+	sort.Strings(shadowed)
+	for _, sym := range shadowed {
+		result.Skipped = append(result.Skipped, models.ItemNote{
+			RelPath: sym,
+			Message: "local path is a symlink; skipping remote deletions for this path and its descendants",
+		})
+	}
 }
 
 func splitStemExt(name string) (stem, ext string) {
@@ -663,10 +697,13 @@ func (l *SyncLock) Release() {
 
 // SyncOptions configures a SyncEngine.RunSync pass.
 type SyncOptions struct {
-	DryRun   bool
-	FullScan bool
-	Progress *SyncProgress
+	DryRun     bool
+	FullScan   bool
+	RebindRoot bool
+	Progress   *SyncProgress
 }
+
+var errRootIdentityChanged = fmt.Errorf("%w: local sync root identity changed", models.ErrICloudSync)
 
 // Engine executes two-way sync cycles between a local directory and a RemoteDriveBackend.
 type Engine struct {
@@ -718,33 +755,54 @@ func dirFSIdentity(info os.FileInfo) string {
 	return ""
 }
 
-func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]state.SyncRecord, dryRun bool) (needRemoteAccountBind bool, err error) {
+func verifyRootIdentity(localDir, expectedDirID string) error {
+	if expectedDirID == "" {
+		return nil
+	}
+	info, err := os.Stat(localDir)
+	if err != nil {
+		return fmt.Errorf("%w: local sync root %q became inaccessible during sync: %v", errRootIdentityChanged, localDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: local sync root %q is no longer a directory", errRootIdentityChanged, localDir)
+	}
+	curID := dirFSIdentity(info)
+	if curID == "" || curID != expectedDirID {
+		return fmt.Errorf(
+			"%w: local sync root %q filesystem identity changed mid-sync (%s -> %s); aborting to prevent cloud deletions",
+			errRootIdentityChanged, localDir, expectedDirID, curID,
+		)
+	}
+	return nil
+}
+
+func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]state.SyncRecord, opts SyncOptions) (expectedDirID string, needRemoteAccountBind bool, err error) {
 	hasBaseline := len(baseline) > 0
 	canonDir := canonicalDirPath(localDir)
 	appleID := strings.ToLower(strings.TrimSpace(e.Config.AppleID))
 
 	recordedDir, hasDir, err := e.State.GetMeta("sync_local_dir")
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	if hasDir && recordedDir != "" && recordedDir != canonDir {
-		return false, fmt.Errorf(
-			"%w: state database %s is bound to local_dir %q, refusing to sync with %q to prevent accidental deletions (remove state.db if you intentionally moved local_dir)",
+	if hasDir && recordedDir != "" && recordedDir != canonDir && !opts.RebindRoot {
+		return "", false, fmt.Errorf(
+			"%w: state database %s is bound to local_dir %q, refusing to sync with %q to prevent accidental deletions (run 'icloud-sync sync --rebind-root' to bind this directory while preserving your baseline, or remove state.db to start fresh)",
 			models.ErrICloudSync, e.State.DBPath, recordedDir, canonDir,
 		)
 	}
 
 	recordedDirID, hasDirID, err := e.State.GetMeta("sync_local_dir_id")
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 
 	recordedAppleID, hasApple, err := e.State.GetMeta("sync_apple_id")
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
 	if hasApple && recordedAppleID != "" && appleID != "" && !strings.EqualFold(recordedAppleID, appleID) {
-		return false, fmt.Errorf(
+		return "", false, fmt.Errorf(
 			"%w: state database %s is bound to Apple ID %q, refusing to sync with %q",
 			models.ErrICloudSync, e.State.DBPath, recordedAppleID, appleID,
 		)
@@ -753,80 +811,82 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 	var curDirID string
 	if info, statErr := os.Stat(localDir); statErr == nil && info.IsDir() {
 		curDirID = dirFSIdentity(info)
-	} else if hasBaseline {
+	} else if hasBaseline || opts.RebindRoot {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return false, fmt.Errorf(
+			return "", false, fmt.Errorf(
 				"%w: local sync root %q does not exist while state database %s tracks existing files; refusing to recreate an empty directory and delete cloud files",
 				models.ErrICloudSync, localDir, e.State.DBPath,
 			)
 		}
 		if statErr != nil {
-			return false, statErr
+			return "", false, statErr
 		}
-		return false, fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, localDir)
+		return "", false, fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, localDir)
 	}
 
 	// Guard against missing/unmounted/replaced/unrelated local root when baseline already tracks items!
 	if hasBaseline {
-		if hasDirID && recordedDirID != "" && curDirID != "" && recordedDirID != curDirID {
-			return false, fmt.Errorf(
-				"%w: local sync root %q filesystem identity changed (%s -> %s); refusing to sync an unmounted or replaced directory and delete cloud files",
-				models.ErrICloudSync, localDir, recordedDirID, curDirID,
-			)
-		}
-		// Upgrading an existing populated DB without sync_local_dir or sync_local_dir_id: never accept
-		// an empty directory or bare shared folder name (like "Documents") as proof of identity.
-		if !hasDir || recordedDir == "" || !hasDirID || recordedDirID == "" {
-			hasTrackedFiles := false
-			for _, rec := range baseline {
-				if rec.ItemType == models.ItemTypeFile {
-					hasTrackedFiles = true
-					break
-				}
+		if !opts.RebindRoot {
+			if hasDirID && recordedDirID != "" && curDirID != "" && recordedDirID != curDirID {
+				return "", false, fmt.Errorf(
+					"%w: local sync root %q filesystem identity changed (%s -> %s); refusing to sync an unmounted or replaced directory and delete cloud files (run 'icloud-sync sync --rebind-root' to explicitly bind this directory while preserving your baseline)",
+					models.ErrICloudSync, localDir, recordedDirID, curDirID,
+				)
 			}
-			matched := false
-			if hasTrackedFiles {
-				for rel, rec := range baseline {
-					if rec.ItemType != models.ItemTypeFile || !isSafeRelPath(rel) {
-						continue
-					}
-					p := filepath.Join(localDir, filepath.FromSlash(rel))
-					fi, lerr := os.Lstat(p)
-					if lerr != nil || !fi.Mode().IsRegular() {
-						continue
-					}
-					if rec.LocalSize != nil && fi.Size() != *rec.LocalSize {
-						continue
-					}
-					if rec.LocalSHA256 != nil && *rec.LocalSHA256 != "" {
-						sha, shaErr := ComputeSHA256(p)
-						if shaErr != nil || sha != *rec.LocalSHA256 {
-							continue
-						}
-					}
-					matched = true
-					break
-				}
-			} else {
-				genericTop := map[string]bool{"documents": true, "desktop": true, "downloads": true, "pictures": true, "movies": true}
-				for rel := range baseline {
-					if !isSafeRelPath(rel) {
-						continue
-					}
-					if genericTop[strings.ToLower(rel)] {
-						continue
-					}
-					if fi, lerr := os.Lstat(filepath.Join(localDir, filepath.FromSlash(rel))); lerr == nil && fi.IsDir() {
-						matched = true
+			// Upgrading an existing populated DB without sync_local_dir or sync_local_dir_id: never accept
+			// an empty directory or bare shared folder name (like "Documents") as proof of identity.
+			if !hasDir || recordedDir == "" || !hasDirID || recordedDirID == "" {
+				hasTrackedFiles := false
+				for _, rec := range baseline {
+					if rec.ItemType == models.ItemTypeFile {
+						hasTrackedFiles = true
 						break
 					}
 				}
-			}
-			if !matched {
-				return false, fmt.Errorf(
-					"%w: state database %s tracks existing files without a bound local_dir identity, and no verified tracked file exists in %q; refusing to bind to an unmounted, unrelated, or empty directory",
-					models.ErrICloudSync, e.State.DBPath, localDir,
-				)
+				matched := false
+				if hasTrackedFiles {
+					for rel, rec := range baseline {
+						if rec.ItemType != models.ItemTypeFile || !isSafeRelPath(rel) {
+							continue
+						}
+						p := filepath.Join(localDir, filepath.FromSlash(rel))
+						fi, lerr := os.Lstat(p)
+						if lerr != nil || !fi.Mode().IsRegular() {
+							continue
+						}
+						if rec.LocalSize != nil && fi.Size() != *rec.LocalSize {
+							continue
+						}
+						if rec.LocalSHA256 != nil && *rec.LocalSHA256 != "" {
+							sha, shaErr := ComputeSHA256(p)
+							if shaErr != nil || sha != *rec.LocalSHA256 {
+								continue
+							}
+						}
+						matched = true
+						break
+					}
+				} else {
+					genericTop := map[string]bool{"documents": true, "desktop": true, "downloads": true, "pictures": true, "movies": true}
+					for rel := range baseline {
+						if !isSafeRelPath(rel) {
+							continue
+						}
+						if genericTop[strings.ToLower(rel)] {
+							continue
+						}
+						if fi, lerr := os.Lstat(filepath.Join(localDir, filepath.FromSlash(rel))); lerr == nil && fi.IsDir() {
+							matched = true
+							break
+						}
+					}
+				}
+				if !matched {
+					return "", false, fmt.Errorf(
+						"%w: state database %s tracks existing files without a bound local_dir identity, and no verified tracked file exists in %q; refusing to bind to an unmounted, unrelated, or empty directory (run 'icloud-sync sync --rebind-root' to explicitly bind this directory while preserving your baseline and pending edits)",
+						models.ErrICloudSync, e.State.DBPath, localDir,
+					)
+				}
 			}
 		}
 		// Upgrading a populated DB without sync_apple_id: defer binding until remote scan proves
@@ -836,24 +896,26 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 		}
 	}
 
-	if !dryRun {
-		if !hasDir || recordedDir == "" {
+	if !opts.DryRun {
+		if !hasDir || recordedDir == "" || (opts.RebindRoot && recordedDir != canonDir) {
 			if err := e.State.SetMeta("sync_local_dir", canonDir); err != nil {
-				return false, err
+				return "", false, err
 			}
 		}
-		if curDirID != "" && (!hasDirID || recordedDirID == "") {
+		// Always record the accepted root identity before transfers add baseline records, including
+		// when recreating an empty sync root (!hasBaseline) or explicitly rebinding (--rebind-root).
+		if curDirID != "" && (!hasDirID || recordedDirID == "" || (!hasBaseline && recordedDirID != curDirID) || (opts.RebindRoot && recordedDirID != curDirID)) {
 			if err := e.State.SetMeta("sync_local_dir_id", curDirID); err != nil {
-				return false, err
+				return "", false, err
 			}
 		}
 		if !needRemoteAccountBind && appleID != "" && (!hasApple || recordedAppleID == "") {
 			if err := e.State.SetMeta("sync_apple_id", appleID); err != nil {
-				return false, err
+				return "", false, err
 			}
 		}
 	}
-	return needRemoteAccountBind, nil
+	return curDirID, needRemoteAccountBind, nil
 }
 
 func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.SyncRecord, remoteItems map[string]models.RemoteItem, dryRun bool) error {
@@ -919,7 +981,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 			return nil, err
 		}
 	}
-	needRemoteAccountBind, err := e.verifyBaselineBinding(localDir, baseline, opts.DryRun)
+	expectedDirID, needRemoteAccountBind, err := e.verifyBaselineBinding(localDir, baseline, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -956,13 +1018,19 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
 		opts.Progress.OnPhase("scan_local")
 	}
-	localItems, err := ScanLocalTree(localDir, pathFilter)
+	if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
+		return nil, err
+	}
+	localItems, skippedSymlinks, err := scanLocalTreeWithSymlinks(localDir, pathFilter)
 	if err != nil {
+		return nil, err
+	}
+	if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
 		return nil, err
 	}
 
 	if streaming, ok := e.Remote.(StreamingDriveBackend); ok {
-		return e.runStreamingSync(ctx, streaming, startedAt, localDir, pathFilter, filterSig, filterChanged, needRemoteAccountBind, baseline, localItems, folderCache, effectiveFullScan, opts)
+		return e.runStreamingSync(ctx, streaming, startedAt, localDir, expectedDirID, pathFilter, filterSig, filterChanged, needRemoteAccountBind, baseline, localItems, skippedSymlinks, folderCache, effectiveFullScan, opts)
 	}
 
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
@@ -991,9 +1059,10 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		opts.Progress.OnPhase("plan")
 	}
 	actions := planner.PlanSync(baseline, localItems, remoteItems, planner.Options{
-		ConflictPolicy: e.Config.ConflictPolicy,
-		DeletePolicy:   e.Config.DeletePolicy,
-		HashFn:         func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) },
+		ConflictPolicy:  e.Config.ConflictPolicy,
+		DeletePolicy:    e.Config.DeletePolicy,
+		HashFn:          func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) },
+		SkippedSymlinks: skippedSymlinks,
 	})
 	if opts.Progress != nil && opts.Progress.OnPlanReady != nil {
 		opts.Progress.OnPlanReady(len(localItems), len(remoteItems), actions)
@@ -1003,11 +1072,12 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		DryRun:         opts.DryRun,
 		ActionsPlanned: actions,
 	}
+	recordSkippedBaselineSymlinks(baseline, skippedSymlinks, result)
 	if opts.DryRun {
 		return result, nil
 	}
 
-	if err := e.executePlan(ctx, actions, baseline, localDir, result, opts.Progress); err != nil {
+	if err := e.executePlan(ctx, actions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
 		e.recordRunSummary(startedAt, result)
 		return result, err
 	}
@@ -1033,12 +1103,14 @@ func (e *Engine) runStreamingSync(
 	streaming StreamingDriveBackend,
 	startedAt float64,
 	localDir string,
+	expectedDirID string,
 	pathFilter *ignore.PathFilter,
 	filterSig string,
 	filterChanged bool,
 	needRemoteAccountBind bool,
 	baseline map[string]state.SyncRecord,
 	localItems map[string]models.LocalItem,
+	skippedSymlinks map[string]struct{},
 	folderCache map[string]state.FolderFingerprint,
 	effectiveFullScan bool,
 	opts SyncOptions,
@@ -1058,6 +1130,7 @@ func (e *Engine) runStreamingSync(
 	}
 
 	result := &models.SyncResult{DryRun: opts.DryRun}
+	recordSkippedBaselineSymlinks(baseline, skippedSymlinks, result)
 	allRemoteFolders := make(map[string]struct{})
 	expandedParents := make(map[string]models.RemoteItem)
 	var deferredCacheRemotes []map[string]models.RemoteItem
@@ -1112,13 +1185,14 @@ func (e *Engine) runStreamingSync(
 	}
 	if len(rootFilesBase) > 0 || len(rootFilesLocal) > 0 || len(rootFilesRemote) > 0 {
 		rootActions := planner.PlanSync(rootFilesBase, rootFilesLocal, rootFilesRemote, planner.Options{
-			ConflictPolicy: e.Config.ConflictPolicy,
-			DeletePolicy:   e.Config.DeletePolicy,
-			HashFn:         hashFn,
+			ConflictPolicy:  e.Config.ConflictPolicy,
+			DeletePolicy:    e.Config.DeletePolicy,
+			HashFn:          hashFn,
+			SkippedSymlinks: skippedSymlinks,
 		})
 		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
 		if !opts.DryRun && len(rootActions) > 0 {
-			if err := e.executePlan(ctx, rootActions, baseline, localDir, result, opts.Progress); err != nil {
+			if err := e.executePlan(ctx, rootActions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
 				e.recordRunSummary(startedAt, result)
 				return result, err
 			}
@@ -1163,12 +1237,13 @@ func (e *Engine) runStreamingSync(
 				parentLocal[folderName] = l
 			}
 			parentActions := planner.PlanSync(parentBase, parentLocal, map[string]models.RemoteItem{folderName: *rem}, planner.Options{
-				ConflictPolicy: e.Config.ConflictPolicy,
-				DeletePolicy:   e.Config.DeletePolicy,
+				ConflictPolicy:  e.Config.ConflictPolicy,
+				DeletePolicy:    e.Config.DeletePolicy,
+				SkippedSymlinks: skippedSymlinks,
 			})
 			result.ActionsPlanned = append(result.ActionsPlanned, parentActions...)
 			if !opts.DryRun && len(parentActions) > 0 {
-				if err := e.executePlan(ctx, parentActions, baseline, localDir, result, opts.Progress); err != nil {
+				if err := e.executePlan(ctx, parentActions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
 					e.recordRunSummary(startedAt, result)
 					return result, err
 				}
@@ -1224,13 +1299,14 @@ func (e *Engine) runStreamingSync(
 			}
 			if len(dirFilesBase) > 0 || len(dirFilesLocal) > 0 || len(dirFilesRemote) > 0 {
 				dfActions := planner.PlanSync(dirFilesBase, dirFilesLocal, dirFilesRemote, planner.Options{
-					ConflictPolicy: e.Config.ConflictPolicy,
-					DeletePolicy:   e.Config.DeletePolicy,
-					HashFn:         hashFn,
+					ConflictPolicy:  e.Config.ConflictPolicy,
+					DeletePolicy:    e.Config.DeletePolicy,
+					HashFn:          hashFn,
+					SkippedSymlinks: skippedSymlinks,
 				})
 				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
 				if !opts.DryRun && len(dfActions) > 0 {
-					if err := e.executePlan(ctx, dfActions, baseline, localDir, result, opts.Progress); err != nil {
+					if err := e.executePlan(ctx, dfActions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
 						e.recordRunSummary(startedAt, result)
 						return result, err
 					}
@@ -1344,9 +1420,10 @@ func (e *Engine) runStreamingSync(
 		}
 
 		subActions := planner.PlanSync(subBase, subLocal, subRemote, planner.Options{
-			ConflictPolicy: e.Config.ConflictPolicy,
-			DeletePolicy:   e.Config.DeletePolicy,
-			HashFn:         hashFn,
+			ConflictPolicy:  e.Config.ConflictPolicy,
+			DeletePolicy:    e.Config.DeletePolicy,
+			HashFn:          hashFn,
+			SkippedSymlinks: skippedSymlinks,
 		})
 		result.ActionsPlanned = append(result.ActionsPlanned, subActions...)
 
@@ -1356,7 +1433,7 @@ func (e *Engine) runStreamingSync(
 		}
 		if !opts.DryRun {
 			if len(subActions) > 0 {
-				execErr := e.executePlan(ctx, subActions, baseline, localDir, unitResult, opts.Progress)
+				execErr := e.executePlan(ctx, subActions, baseline, localDir, expectedDirID, unitResult, opts.Progress)
 				result.Merge(unitResult)
 				if execErr != nil {
 					e.recordRunSummary(startedAt, result)
@@ -1417,6 +1494,7 @@ func (e *Engine) executePlan(
 	actions []models.SyncAction,
 	baseline map[string]state.SyncRecord,
 	localDir string,
+	expectedDirID string,
 	result *models.SyncResult,
 	progress *SyncProgress,
 ) error {
@@ -1449,9 +1527,9 @@ func (e *Engine) executePlan(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := e.executeAction(ctx, action, baseline, localDir, maxBytes, result)
+		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, result)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRootIdentityChanged) {
 				return err
 			}
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
@@ -1611,9 +1689,9 @@ func (e *Engine) executePlan(
 				continue
 			}
 		}
-		err := e.executeAction(ctx, action, baseline, localDir, maxBytes, result)
+		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, result)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRootIdentityChanged) {
 				return err
 			}
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
@@ -1836,6 +1914,28 @@ func (e *Engine) runTransferIO(
 		if err != nil {
 			return transferOutcome{}, err
 		}
+		// When replacing an existing untracked remote file (e.g. initial sync or rebuilt baseline
+		// under prefer-local), verify content equality before uploading so identical cloud documents
+		// are not moved to Trash and recreated with a new remote ID.
+		if action.RemoteItem != nil {
+			if _, inBaseline := baseline[relPath]; !inBaseline && stBefore.Size() == action.RemoteItem.Size {
+				tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
+				dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
+				if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
+					_ = os.Remove(tmpPath)
+					return transferOutcome{}, fmt.Errorf("cannot verify remote content before replacing %q: %w", relPath, err)
+				}
+				remoteSHA, err := ComputeSHA256(tmpPath)
+				_ = os.Remove(tmpPath)
+				if err != nil {
+					return transferOutcome{}, err
+				}
+				if remoteSHA == shaBefore {
+					rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, stBefore, &shaBefore)
+					return transferOutcome{record: &rec}, nil
+				}
+			}
+		}
 		rem, err := e.Remote.UploadFile(ctx, relPath, localPath, action.RemoteItem)
 		if err != nil {
 			return transferOutcome{}, err
@@ -2019,6 +2119,7 @@ func (e *Engine) executeAction(
 	action models.SyncAction,
 	baseline map[string]state.SyncRecord,
 	localDir string,
+	expectedDirID string,
 	maxBytes *int64,
 	result *models.SyncResult,
 ) error {
@@ -2138,6 +2239,9 @@ func (e *Engine) executeAction(
 	case models.ActionDeleteRemote:
 		if action.RemoteItem == nil {
 			return fmt.Errorf("missing remote item for delete_remote %s", relPath)
+		}
+		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
+			return err
 		}
 		useTrash := e.Config.DeletePolicy == config.DeleteTrash
 		if err := e.Remote.Delete(ctx, *action.RemoteItem, useTrash); err != nil {
