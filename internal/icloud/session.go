@@ -285,6 +285,48 @@ func (s *Session) saveLocked() error {
 	return nil
 }
 
+// RotateGeneration starts a fresh session generation on disk and clears stale auth tokens
+// so any concurrent stale daemon process holding an older generation refuses to overwrite this login.
+func (s *Session) RotateGeneration() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.generation = uuid.New().String()
+	s.cleared = false
+	s.clearGen = getSessionClearGen(s.sessionDir)
+	delete(s.data, "session_token")
+	delete(s.data, "trust_token")
+	delete(s.data, "scnt")
+	delete(s.data, "session_id")
+	delete(s.data, "grant_code")
+
+	ps := PersistedSession{
+		AppleID:    s.appleID,
+		ClientID:   s.clientID,
+		Generation: s.generation,
+		Data:       s.data,
+		Cookies:    s.cookies,
+	}
+	raw, err := json.MarshalIndent(ps, "", "  ")
+	if err != nil {
+		return err
+	}
+	if _, err := config.EnsurePrivateDir(filepath.Dir(s.sessionPath)); err != nil {
+		return err
+	}
+	tmp := s.sessionPath + ".tmp-" + uuid.New().String()
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, s.sessionPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(s.sessionPath, 0o600)
+	s.hasPersisted = true
+	return nil
+}
+
 // ClientID returns the stable session client UUID.
 func (s *Session) ClientID() string {
 	s.mu.RLock()

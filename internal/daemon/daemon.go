@@ -280,8 +280,33 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 
 // RunForever starts the recursive fsnotify watcher and runs the debounce + polling loop until stopped.
 func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error {
-	if err := os.MkdirAll(d.Config.LocalDir, 0o755); err != nil {
-		return err
+	// Never recreate a missing local sync root when the state DB already tracks synced items;
+	// doing so would bypass the engine's missing-root guard and trigger remote deletions.
+	if _, statErr := os.Stat(d.StateDBPath); statErr == nil {
+		if st, openErr := state.Open(d.StateDBPath); openErr == nil {
+			files, folders, countErr := st.CountItems()
+			_ = st.Close()
+			if countErr == nil && (files+folders) > 0 {
+				info, dirErr := os.Stat(d.Config.LocalDir)
+				if dirErr != nil {
+					if errors.Is(dirErr, os.ErrNotExist) {
+						return fmt.Errorf(
+							"%w: local sync root %q does not exist while state database %s tracks %d item(s); refusing to recreate an empty directory",
+							models.ErrICloudSync, d.Config.LocalDir, d.StateDBPath, files+folders,
+						)
+					}
+					return dirErr
+				}
+				if !info.IsDir() {
+					return fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, d.Config.LocalDir)
+				}
+			}
+		}
+	}
+	if _, err := os.Stat(d.Config.LocalDir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(d.Config.LocalDir, 0o755); err != nil {
+			return err
+		}
 	}
 	localRoot, err := filepath.Abs(d.Config.LocalDir)
 	if err != nil {

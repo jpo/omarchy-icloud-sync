@@ -932,3 +932,281 @@ func TestSecurityRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 		t.Fatal("symlink escape wrote file outside localDir!")
 	}
 }
+
+func TestLegacyBaselineRefusesUnrelatedDirWithIcloudignore(t *testing.T) {
+	tmp := t.TempDir()
+	unrelatedDir := filepath.Join(tmp, "unrelated")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(unrelatedDir, 0o755)
+	// Put ONLY .icloudignore in the unrelated directory (non-empty dir, zero baseline overlap).
+	_ = os.WriteFile(filepath.Join(unrelatedDir, ".icloudignore"), []byte("*.tmp\n"), 0o644)
+
+	rem := newFakeRemote()
+	rem.addFile("important.txt", []byte("cloud-data"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	remID := "file-important.txt"
+	if err := st.Upsert(state.SyncRecord{RelPath: "important.txt", ItemType: models.ItemTypeFile, RemoteID: &remID}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = unrelatedDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected error refusing to bind legacy baseline to unrelated dir with .icloudignore")
+	}
+	if _, exists := rem.files["important.txt"]; !exists {
+		t.Fatal("cloud file was deleted after binding to unrelated directory!")
+	}
+}
+
+func TestLegacyBaselineRefusesDifferentEmptyAppleAccount(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "important.txt"), []byte("local-precious"), 0o644)
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	remID := "file-important.txt"
+	if err := st.Upsert(state.SyncRecord{RelPath: "important.txt", ItemType: models.ItemTypeFile, RemoteID: &remID}); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy DB has local_dir bound, but no sync_apple_id yet.
+	_ = st.SetMeta("sync_local_dir", localDir)
+
+	// Switch to a completely different, empty Apple account!
+	emptyRem := newFakeRemote()
+	cfg := config.DefaultConfig()
+	cfg.AppleID = "different-account@icloud.com"
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, emptyRem)
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected error refusing to bind legacy DB to different empty Apple account")
+	}
+	data, err := os.ReadFile(filepath.Join(localDir, "important.txt"))
+	if err != nil || string(data) != "local-precious" {
+		t.Fatalf("local file was deleted by empty different Apple account! err=%v data=%q", err, data)
+	}
+}
+
+type createDuringDownloadRemote struct {
+	*fakeRemote
+	targetPath string
+	localBody  []byte
+}
+
+func (r *createDuringDownloadRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if err := r.fakeRemote.DownloadFile(ctx, remote, destPath); err != nil {
+		return err
+	}
+	// Simulate user creating the file locally WHILE the download was streaming!
+	if remote.RelPath == "race.txt" {
+		_ = os.WriteFile(r.targetPath, r.localBody, 0o644)
+	}
+	return nil
+}
+
+func TestDownloadPreservesFileCreatedDuringTransfer(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("race.txt", []byte("remote-version"))
+	rem := &createDuringDownloadRemote{
+		fakeRemote: baseRem,
+		targetPath: filepath.Join(localDir, "race.txt"),
+		localBody:  []byte("created-during-download"),
+	}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Conflicts) != 1 || res.Conflicts[0].OriginalPath != "race.txt" {
+		t.Fatalf("expected conflict preserving concurrently created file, got conflicts=%+v", res.Conflicts)
+	}
+	gotRemote, _ := os.ReadFile(filepath.Join(localDir, "race.txt"))
+	gotConflict, _ := os.ReadFile(filepath.Join(localDir, filepath.FromSlash(res.Conflicts[0].ConflictCopy)))
+	if string(gotRemote) != "remote-version" || string(gotConflict) != "created-during-download" {
+		t.Fatalf("unexpected file contents: remote=%q conflict=%q", gotRemote, gotConflict)
+	}
+}
+
+type failingSubtreeRemote struct {
+	*fakeRemote
+	failPath string
+}
+
+func (r *failingSubtreeRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if remote.RelPath == r.failPath {
+		return errors.New("simulated download error")
+	}
+	return r.fakeRemote.DownloadFile(ctx, remote, destPath)
+}
+
+func TestPartiallyFailedFilterChangeDoesNotPoisonFolderCache(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(filepath.Join(localDir, "A"), 0o755)
+
+	baseRem := newFakeRemote()
+	baseRem.addFolder("A", 1, 10)
+	baseRem.addFile("A/secret.txt", []byte("cloud-original"))
+	baseRem.addFolder("B", 1, 10)
+	baseRem.addFile("B/fail.txt", []byte("will-fail"))
+	rem := &failingSubtreeRemote{fakeRemote: baseRem, failPath: "B/fail.txt"}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Run with temporary ignore rule hiding A/secret.txt, while subtree B fails.
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.IgnorePatterns = append(cfg.IgnorePatterns, "secret.txt")
+	eng := engine.New(cfg, st, rem)
+	res1, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.Errors) == 0 {
+		t.Fatal("expected error on B/fail.txt")
+	}
+
+	// Verify folder_cache was NOT poisoned with folder A under the temporary filter.
+	fc, err := st.GetFolderCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, poisoned := fc["A"]; poisoned {
+		t.Fatalf("folder_cache poisoned with folder A during partially failed filter change: %+v", fc)
+	}
+
+	// 2. Revert ignore rule and place a local A/secret.txt; next sync MUST see cloud A/secret.txt (conflict, NOT overwrite!).
+	_ = os.WriteFile(filepath.Join(localDir, "A", "secret.txt"), []byte("local-new"), 0o644)
+	rem.failPath = ""
+	cfg.IgnorePatterns = config.DefaultConfig().IgnorePatterns
+	eng2 := engine.New(cfg, st, rem)
+	res2, err := eng2.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Conflicts) != 1 || res2.Conflicts[0].OriginalPath != "A/secret.txt" {
+		t.Fatalf("expected keep-both conflict for A/secret.txt instead of cloud overwrite; res=%+v", res2)
+	}
+	if string(baseRem.files["A/secret.txt"]) != "cloud-original" {
+		t.Fatalf("cloud file was overwritten: %q", baseRem.files["A/secret.txt"])
+	}
+}
+
+func TestLocalDeleteFailsClosedWhenChecksumUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses chmod 0000")
+	}
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("locked.txt", []byte("12345"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(localDir, "locked.txt")
+	if err := os.Chmod(target, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(target, 0o644) }()
+
+	// Delete remotely; local delete MUST fail closed because SHA-256 cannot be read!
+	delete(rem.files, "locked.txt")
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.DeletedLocal) != 0 || len(res.Errors) == 0 {
+		t.Fatalf("expected unreadable file delete to fail closed; res=%+v", res)
+	}
+	if _, statErr := os.Lstat(target); statErr != nil {
+		t.Fatalf("unreadable local file was deleted! err=%v", statErr)
+	}
+}
+
+func TestCancelInsideOnActionStartPreventsLocalDelete(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("keep.txt", []byte("do-not-delete"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	delete(rem.files, "keep.txt")
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err = eng.RunSync(ctx, engine.SyncOptions{
+		Progress: &engine.SyncProgress{
+			OnActionStart: func(_, _ int, act models.SyncAction) {
+				if act.Kind == models.ActionDeleteLocal {
+					cancel()
+				}
+			},
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(localDir, "keep.txt")); statErr != nil {
+		t.Fatalf("local file was deleted even though ctx was canceled in OnActionStart: %v", statErr)
+	}
+}

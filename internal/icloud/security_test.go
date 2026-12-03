@@ -251,3 +251,60 @@ func TestSecurityDownloadStreamEnforcesMaxBytes(t *testing.T) {
 		t.Fatalf("expected temp file to be cleaned up, found %d entries", len(entries))
 	}
 }
+
+func TestRecoverFromTrashDetectsHTTP200ItemRejection(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{{"drivewsid": "FILE::com.apple.CloudDocs::f1", "status": "CONFLICT"}},
+		})
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	if err := adapter.recoverFromTrash(context.Background(), "FILE::com.apple.CloudDocs::f1", "e1-trashed"); err == nil {
+		t.Fatal("expected recoverFromTrash to fail on HTTP 200 item-level CONFLICT status")
+	}
+}
+
+func TestPlainLoginGenerationRotationBlocksStaleDaemon(t *testing.T) {
+	sessDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Apple-Session-Token", r.URL.Query().Get("tok"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Daemon loads/saves initial session (gen1).
+	sOld, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AllowTestHTTPForSession(sOld)
+	r1, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-old", RequestOptions{})
+	_ = r1.Body.Close()
+
+	// Plain login (WITHOUT ClearSessionCache) loads existing session, then srpLogin calls RotateGeneration().
+	sNew, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AllowTestHTTPForSession(sNew)
+	if err := sNew.RotateGeneration(); err != nil {
+		t.Fatal(err)
+	}
+	r2, _ := sNew.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-new", RequestOptions{})
+	_ = r2.Body.Close()
+
+	// Delayed response on stale daemon attempts to save tok-stale — MUST NOT overwrite tok-new!
+	r3, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-stale", RequestOptions{})
+	_ = r3.Body.Close()
+
+	sCheck, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sCheck.GetData("session_token"); got != "tok-new" {
+		t.Fatalf("stale daemon overwrote plain login session: got %q, want tok-new", got)
+	}
+}

@@ -136,3 +136,48 @@ func TestDaemonRequestStopCancelsActiveSync(t *testing.T) {
 		t.Fatal("daemon did not exit after RequestStop")
 	}
 }
+
+func TestDaemonStartupRefusesToRecreateMissingBoundRoot(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remID := "file-1"
+	if err := st.Upsert(state.SyncRecord{
+		RelPath:  "important.txt",
+		ItemType: models.ItemTypeFile,
+		RemoteID: &remID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// localDir does NOT exist (e.g., renamed or unmounted).
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	var remoteCalled atomic.Int32
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: dbPath,
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", time.Hour),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			remoteCalled.Add(1)
+			return nil, nil
+		},
+	})
+
+	err = d.RunForever(context.Background(), false)
+	if err == nil {
+		t.Fatal("expected daemon RunForever to fail when bound localDir is missing")
+	}
+	if _, statErr := os.Stat(localDir); !os.IsNotExist(statErr) {
+		t.Fatalf("daemon recreated missing localDir: %v", statErr)
+	}
+	if remoteCalled.Load() != 0 {
+		t.Fatalf("daemon should not contact remote when bound root is missing; calls=%d", remoteCalled.Load())
+	}
+}

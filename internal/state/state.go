@@ -468,6 +468,12 @@ func (s *Store) SaveFolderCache(fps []FolderFingerprint) error {
 	return tx.Commit()
 }
 
+// ClearFolderCache removes all cached folder fingerprints from folder_cache.
+func (s *Store) ClearFolderCache() error {
+	_, err := s.db.Exec("DELETE FROM folder_cache")
+	return err
+}
+
 // InvalidateFolderCache removes specific folders and all their ancestor folders from folder_cache.
 func (s *Store) InvalidateFolderCache(relPaths map[string]struct{}) error {
 	if len(relPaths) == 0 {

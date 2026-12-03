@@ -434,7 +434,8 @@ func TestUploadSafetyChecksSourceAndRecoversOnCommitError(t *testing.T) {
 		_ = r.Body.Close()
 	}
 
-	existing := &models.RemoteItem{RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::com.apple.CloudDocs::f1"}
+	e1 := "e1"
+	existing := &models.RemoteItem{RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::com.apple.CloudDocs::f1", ETag: &e1}
 
 	// 1. Missing local file must NOT trash the existing remote copy.
 	_, err := adapter.UploadFile(context.Background(), "doc.txt", filepath.Join(t.TempDir(), "missing.txt"), existing)
@@ -698,7 +699,8 @@ func TestCanceledUploadStillRecoversTrashedPreviousVersion(t *testing.T) {
 		cancel()
 	}()
 
-	existing := &models.RemoteItem{RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::com.apple.CloudDocs::f1"}
+	e1 := "e1"
+	existing := &models.RemoteItem{RelPath: "doc.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::com.apple.CloudDocs::f1", ETag: &e1}
 	_, err := adapter.UploadFile(ctx, "doc.txt", localFile, existing)
 	if err == nil {
 		t.Fatal("expected canceled upload error")
@@ -745,5 +747,188 @@ func TestStaleSessionDoesNotOverwriteFreshLogin(t *testing.T) {
 	}
 	if got := sCheck.GetData("session_token"); got != "tok-new" {
 		t.Fatalf("stale session overwrote fresh credentials: got %q, want tok-new", got)
+	}
+}
+
+func TestUploadAndDeleteRejectUnseenRemoteVersions(t *testing.T) {
+	var mutations atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{
+							"drivewsid": "FILE::com.apple.CloudDocs::live-id",
+							"docwsid":   "live-id",
+							"name":      "doc",
+							"extension": "txt",
+							"type":      "FILE",
+							"etag":      "etag-live",
+							"size":      5,
+							"zone":      "com.apple.CloudDocs",
+						},
+					},
+				},
+			})
+		case "/moveItemsToTrash", "/deleteItems":
+			mutations.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{{"status": "OK"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	localFile := filepath.Join(t.TempDir(), "doc.txt")
+	_ = os.WriteFile(localFile, []byte("local"), 0o644)
+
+	// 1. Upload with existing == nil MUST refuse when a remote file already exists at that path.
+	if _, err := adapter.UploadFile(context.Background(), "doc.txt", localFile, nil); !errors.Is(err, models.ErrRemoteChanged) {
+		t.Fatalf("expected ErrRemoteChanged for unseen remote file on new upload, got %v", err)
+	}
+
+	// 2. Upload with stale planned ETag MUST refuse instead of trashing live version.
+	staleETag := "etag-old"
+	if _, err := adapter.UploadFile(context.Background(), "doc.txt", localFile, &models.RemoteItem{
+		RelPath:   "doc.txt",
+		ItemType:  models.ItemTypeFile,
+		DrivewsID: "FILE::com.apple.CloudDocs::live-id",
+		ETag:      &staleETag,
+	}); !errors.Is(err, models.ErrRemoteChanged) {
+		t.Fatalf("expected ErrRemoteChanged for stale ETag on upload, got %v", err)
+	}
+
+	// 3. Delete file with missing planned ETag MUST refuse instead of using live ETag.
+	if err := adapter.Delete(context.Background(), models.RemoteItem{
+		RelPath:   "doc.txt",
+		ItemType:  models.ItemTypeFile,
+		DrivewsID: "FILE::com.apple.CloudDocs::live-id",
+		ETag:      nil,
+	}, true); !errors.Is(err, models.ErrRemoteChanged) {
+		t.Fatalf("expected ErrRemoteChanged for missing planned ETag on file delete, got %v", err)
+	}
+
+	if mutations.Load() != 0 {
+		t.Fatalf("expected 0 remote mutations, got %d", mutations.Load())
+	}
+}
+
+func TestMalformedNullItemListingAndHTTP403LookupFailClosed(t *testing.T) {
+	// 1. items: [null] must fail instead of looking like an empty folder.
+	nullSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"drivewsid":"FOLDER::com.apple.CloudDocs::root","type":"FOLDER","items":[null]}]`))
+	}))
+	defer nullSrv.Close()
+
+	nullAdapter := icloud.NewTestDriveAdapter(t, nullSrv, t.TempDir())
+	if _, err := nullAdapter.ListTree(context.Background(), ignore.New(nil, nil), engine.ListTreeOptions{}); err == nil {
+		t.Fatal("expected error for malformed items: [null] in ListTree")
+	}
+	if _, err := nullAdapter.ListRootEntries(context.Background(), ignore.New(nil, nil)); err == nil {
+		t.Fatal("expected error for malformed items: [null] in ListRootEntries")
+	}
+
+	// 2. HTTP 403 during child lookup in Delete must NOT be treated as "already absent" (nil).
+	forbiddenSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req []map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req) > 0 && req[0]["drivewsid"] == "FOLDER::com.apple.CloudDocs::root" {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{"drivewsid": "FOLDER::com.apple.CloudDocs::sub", "name": "Sub", "type": "FOLDER"},
+					},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"reason":"forbidden"}`))
+	}))
+	defer forbiddenSrv.Close()
+
+	fAdapter := icloud.NewTestDriveAdapter(t, forbiddenSrv, t.TempDir())
+	et := "e1"
+	err := fAdapter.Delete(context.Background(), models.RemoteItem{
+		RelPath:   "Sub/file.txt",
+		ItemType:  models.ItemTypeFile,
+		DrivewsID: "FILE::com.apple.CloudDocs::f1",
+		ETag:      &et,
+	}, true)
+	if err == nil {
+		t.Fatal("expected error when child lookup returns HTTP 403 during Delete, got nil")
+	}
+}
+
+func TestCanceledTrashMidFlightStillRecoversPreviousVersion(t *testing.T) {
+	var recovered atomic.Int32
+	trashEntered := make(chan struct{})
+	trashProceed := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{"drivewsid": "FILE::com.apple.CloudDocs::f1", "docwsid": "f1", "name": "doc", "extension": "txt", "type": "FILE", "etag": "e1", "size": 5, "zone": "com.apple.CloudDocs"},
+					},
+				},
+			})
+		case "/moveItemsToTrash":
+			close(trashEntered)
+			<-trashProceed
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"drivewsid": "FILE::com.apple.CloudDocs::f1", "etag": "e1-trashed", "status": "OK"}},
+			})
+		case "/putBackItemsFromTrash":
+			recovered.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{{"status": "OK"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	localFile := filepath.Join(t.TempDir(), "doc.txt")
+	_ = os.WriteFile(localFile, []byte("hello"), 0o644)
+
+	go func() {
+		<-trashEntered
+		cancel()
+		close(trashProceed)
+	}()
+
+	e1 := "e1"
+	_, err := adapter.UploadFile(ctx, "doc.txt", localFile, &models.RemoteItem{
+		RelPath:   "doc.txt",
+		ItemType:  models.ItemTypeFile,
+		RemoteID:  "f1",
+		DrivewsID: "FILE::com.apple.CloudDocs::f1",
+		ETag:      &e1,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if recovered.Load() != 1 {
+		t.Fatalf("expected previous version to be recovered after mid-flight trash cancel, got recovered=%d", recovered.Load())
 	}
 }

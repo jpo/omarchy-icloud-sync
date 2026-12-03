@@ -343,6 +343,11 @@ func (c *Client) authenticateWithToken(ctx context.Context, requireTrust bool) e
 }
 
 func (c *Client) srpLogin(ctx context.Context, password string) error {
+	// Rotate session generation before starting a fresh password login so any stale daemon
+	// holding the previous session generation can never overwrite the new credentials.
+	if err := c.session.RotateGeneration(); err != nil {
+		return err
+	}
 	hdrs := c.authHeaders(nil)
 	// Step 1: authorize/signin (establishes initial IDMS session cookies)
 	authResp, err := c.session.Do(ctx, http.MethodGet, c.authEndpoint+"/authorize/signin", RequestOptions{

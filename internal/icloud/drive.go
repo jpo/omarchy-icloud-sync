@@ -556,10 +556,12 @@ func (a *DriveAdapter) getNodeChildren(ctx context.Context, node *DriveNode, for
 		}
 	}
 	out := make([]*DriveNode, 0, len(rawItems))
-	for _, raw := range rawItems {
-		if m, ok := raw.(map[string]any); ok {
-			out = append(out, &DriveNode{Data: m})
+	for i, raw := range rawItems {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("malformed remote folder listing for %s: item[%d] is not an object", node.Name(), i)
 		}
+		out = append(out, &DriveNode{Data: m})
 	}
 	return out, nil
 }
@@ -567,7 +569,10 @@ func (a *DriveAdapter) getNodeChildren(ctx context.Context, node *DriveNode, for
 func (a *DriveAdapter) findChild(ctx context.Context, parent *DriveNode, name string, force bool) (*DriveNode, error) {
 	children, err := a.getNodeChildren(ctx, parent, force)
 	if err != nil {
-		return nil, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	for _, c := range children {
 		if c.Name() == name {
@@ -868,7 +873,9 @@ func (a *DriveAdapter) ListTree(
 			seen[rid] = struct{}{}
 		}
 		var pending []pendingFolder
-		a.ingestRawChildren("", rawItems, pathFilter, items, &pending, seen, opts.FolderCache, baselineChildren, useFastCache)
+		if err := a.ingestRawChildren("", rawItems, pathFilter, items, &pending, seen, opts.FolderCache, baselineChildren, useFastCache); err != nil {
+			return nil, err
+		}
 		if len(pending) == 0 {
 			if opts.OnProgress != nil {
 				opts.OnProgress(1, len(items), "/")
@@ -891,11 +898,15 @@ func (a *DriveAdapter) ingestRawChildren(
 	folderCache map[string]state.FolderFingerprint,
 	baselineChildren map[string][]state.SyncRecord,
 	useFastCache bool,
-) {
-	for _, raw := range rawChildren {
+) error {
+	for i, raw := range rawChildren {
 		m, ok := raw.(map[string]any)
 		if !ok {
-			continue
+			folderName := prefix
+			if folderName == "" {
+				folderName = "/"
+			}
+			return fmt.Errorf("malformed remote folder listing for %s: item[%d] is not an object", folderName, i)
 		}
 		child := &DriveNode{Data: m}
 		if child.Type() == "trash" || child.Type() == "unknown" {
@@ -943,6 +954,7 @@ func (a *DriveAdapter) ingestRawChildren(
 			*pending = append(*pending, pendingFolder{relPath, child})
 		}
 	}
+	return nil
 }
 
 func (a *DriveAdapter) popWeightedBatch(pending *[]pendingFolder) []pendingFolder {
@@ -1167,7 +1179,13 @@ func (a *DriveAdapter) bfsScan(
 				merged[k] = v
 			}
 			entry.node.Data = merged
-			a.ingestRawChildren(entry.prefix, rawItems, pathFilter, items, &pending, seen, opts.FolderCache, baselineChildren, useFastCache)
+			if err := a.ingestRawChildren(entry.prefix, rawItems, pathFilter, items, &pending, seen, opts.FolderCache, baselineChildren, useFastCache); err != nil {
+				for inFlight > 0 {
+					<-resultsCh
+					inFlight--
+				}
+				return nil, err
+			}
 		}
 		if opts.OnProgress != nil {
 			opts.OnProgress(foldersScanned, len(items), lastPath)
@@ -1459,10 +1477,21 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 	if existing != nil {
 		oldNode = a.getCachedNode(norm)
 		if oldNode == nil {
-			oldNode, _ = a.findChild(ctx, parentNode, filename, true)
+			var findErr error
+			oldNode, findErr = a.findChild(ctx, parentNode, filename, true)
+			if findErr != nil {
+				return models.RemoteItem{}, findErr
+			}
 		}
 	} else {
-		oldNode, _ = a.findChild(ctx, parentNode, filename, false)
+		var findErr error
+		oldNode, findErr = a.findChild(ctx, parentNode, filename, true)
+		if findErr != nil {
+			return models.RemoteItem{}, findErr
+		}
+		if oldNode != nil {
+			return models.RemoteItem{}, fmt.Errorf("%w: remote item %q appeared after scan; refusing to overwrite", models.ErrRemoteChanged, norm)
+		}
 	}
 
 	// Verify local source exists and is a regular file (never following symlinks) BEFORE modifying or trashing any remote file.
@@ -1476,18 +1505,36 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 
 	var trashedID, trashedETag string
 	if oldNode != nil && oldNode.Type() == "file" {
-		etag := ""
-		if oldNode.ETag() != nil {
-			etag = *oldNode.ETag()
+		if existing == nil || existing.DrivewsID == "" || existing.ETag == nil || *existing.ETag == "" {
+			return models.RemoteItem{}, fmt.Errorf("%w: upload replacement for %q requires planned remote drivewsid and etag", models.ErrRemoteChanged, norm)
 		}
+		if oldNode.DrivewsID() != existing.DrivewsID {
+			return models.RemoteItem{}, fmt.Errorf("%w: remote %q drivewsid changed (%q -> %q)", models.ErrRemoteChanged, norm, existing.DrivewsID, oldNode.DrivewsID())
+		}
+		if curETag := oldNode.ETag(); curETag != nil && *curETag != "" && *curETag != *existing.ETag {
+			return models.RemoteItem{}, fmt.Errorf("%w: remote %q etag changed (%q -> %q)", models.ErrRemoteChanged, norm, *existing.ETag, *curETag)
+		}
+		if err := ctx.Err(); err != nil {
+			return models.RemoteItem{}, err
+		}
+
+		pinnedID := existing.DrivewsID
+		pinnedETag := *existing.ETag
 		respData, err := withRetry(ctx, 4, 2*time.Second, func() (map[string]any, error) {
-			return a.moveItemToTrash(ctx, oldNode.DrivewsID(), etag)
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			// Detach the in-flight trash HTTP call from caller cancellation so if Apple completes
+			// the trash just as ctx cancels, we still receive the response needed to recover it.
+			trashCtx, trashCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRequestTimeout)
+			defer trashCancel()
+			return a.moveItemToTrash(trashCtx, pinnedID, pinnedETag)
 		})
 		if err != nil {
 			return models.RemoteItem{}, err
 		}
-		trashedID = oldNode.DrivewsID()
-		trashedETag = etag
+		trashedID = pinnedID
+		trashedETag = pinnedETag
 		if items, ok := respData["items"].([]any); ok && len(items) > 0 {
 			if first, ok := items[0].(map[string]any); ok {
 				if id, ok := first["drivewsid"].(string); ok && id != "" {
@@ -1509,6 +1556,12 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 				slog.Warn("failed to recover previous remote version from iCloud Trash", "path", norm, "err", recErr)
 			}
 		}
+	}
+
+	// If caller canceled while moveItemToTrash was in flight, immediately restore the trashed file.
+	if err := ctx.Err(); err != nil {
+		recoverPrevious()
+		return models.RemoteItem{}, err
 	}
 
 	// Re-stat right before sending in case the file vanished or became a symlink while trashing the old version.
@@ -1813,12 +1866,14 @@ func (a *DriveAdapter) Delete(ctx context.Context, remote models.RemoteItem, use
 		}
 		// Never recursively delete a remote folder that still contains children (e.g. ignored or new remote files).
 		nonTrashChildren := 0
-		for _, raw := range rawItems {
-			if m, ok := raw.(map[string]any); ok {
-				child := &DriveNode{Data: m}
-				if child.Type() != "trash" {
-					nonTrashChildren++
-				}
+		for i, raw := range rawItems {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				return "", fmt.Errorf("malformed remote folder listing for %s before delete: item[%d] is not an object", remote.RelPath, i)
+			}
+			child := &DriveNode{Data: m}
+			if child.Type() != "trash" {
+				nonTrashChildren++
 			}
 		}
 		if nonTrashChildren > 0 {
@@ -1847,15 +1902,14 @@ func (a *DriveAdapter) Delete(ctx context.Context, remote models.RemoteItem, use
 		}
 		etag = freshETag
 	} else {
-		// Pin file deletes strictly to the planned ETag; never refresh-and-retry a file ETag.
-		if remote.ETag != nil && *remote.ETag != "" {
-			if cur := node.ETag(); cur != nil && *cur != "" && *cur != *remote.ETag {
-				return fmt.Errorf("%w: remote file %s etag changed (%q -> %q)", models.ErrRemoteChanged, remote.RelPath, *remote.ETag, *cur)
-			}
-			etag = *remote.ETag
-		} else if cur := node.ETag(); cur != nil {
-			etag = *cur
+		// Pin file deletes strictly to the planned DrivewsID and ETag; never fall back to a freshly fetched live ETag.
+		if remote.DrivewsID == "" || remote.ETag == nil || *remote.ETag == "" {
+			return fmt.Errorf("%w: remote file %s delete requires planned drivewsid and etag", models.ErrRemoteChanged, remote.RelPath)
 		}
+		if cur := node.ETag(); cur != nil && *cur != "" && *cur != *remote.ETag {
+			return fmt.Errorf("%w: remote file %s etag changed (%q -> %q)", models.ErrRemoteChanged, remote.RelPath, *remote.ETag, *cur)
+		}
+		etag = *remote.ETag
 	}
 
 	doDelete := func(curETag string) error {
@@ -2019,6 +2073,15 @@ func (a *DriveAdapter) recoverFromTrash(ctx context.Context, nodeID, etag string
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
+	}
+	if topErr := checkJSONPayloadError(resp.StatusCode, body); topErr != nil {
+		return topErr
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err == nil {
+		if itemErr := checkDriveMutationItemsStatus(resp.StatusCode, body, out); itemErr != nil {
+			return itemErr
+		}
 	}
 	return nil
 }
