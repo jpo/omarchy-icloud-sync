@@ -3383,19 +3383,26 @@ type orderedRateLimitRemote struct {
 	*fakeRemote
 	rateLimitRel string
 	okRel        string
-	okDone       chan struct{}
-	allow429     chan struct{}
+	okStarted    chan struct{}
 	once         sync.Once
 	rateLimited  bool
 }
 
 func (r *orderedRateLimitRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
 	if remote.RelPath == r.rateLimitRel && r.rateLimited {
+		// Wait until the sibling worker is in flight for okRel before returning 429.
+		select {
+		case <-r.okStarted:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		return &models.RateLimitError{Msg: "HTTP 429"}
 	}
 	if remote.RelPath == r.okRel && r.rateLimited {
-		// Wait briefly so the 429 worker returns first and sets abortErr before our result is drained!
-		time.Sleep(40 * time.Millisecond)
+		// Signal that we have started, then wait for cancelPool() from the 429 worker so the
+		// main loop deterministically drains and commits our already-in-flight transfer.
+		r.once.Do(func() { close(r.okStarted) })
+		<-ctx.Done()
 	}
 	return r.fakeRemote.DownloadFile(ctx, remote, destPath)
 }
@@ -3412,6 +3419,7 @@ func TestFatalTransferErrorCommitsAlreadyCompletedParallelWorker(t *testing.T) {
 		fakeRemote:   baseRem,
 		rateLimitRel: "a_429.txt",
 		okRel:        "b_ok.txt",
+		okStarted:    make(chan struct{}),
 		rateLimited:  true,
 	}
 

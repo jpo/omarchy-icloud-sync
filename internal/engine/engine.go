@@ -1860,16 +1860,16 @@ func (e *Engine) executePlan(
 // commitDownloadedFile atomically places a downloaded temp file at localPath while preserving
 // any local file created or modified (including same-size, preserved-mtime edits) while the download was in flight.
 func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expectedLocal *models.LocalItem, expectedSHA string) (*models.ConflictRecord, error) {
-	preserveExisting := func() (*models.ConflictRecord, error) {
+	preserveExisting := func() (*models.ConflictRecord, string, error) {
 		conflictPath := MakeConflictPath(localPath)
 		if err := movePath(localPath, conflictPath); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		conflictRel := ""
 		if r, err := filepath.Rel(localDir, conflictPath); err == nil {
 			conflictRel = filepath.ToSlash(r)
 		}
-		return &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel}, nil
+		return &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel}, conflictPath, nil
 	}
 
 	if expectedLocal == nil {
@@ -1883,16 +1883,21 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 		if !info.IsDir() && !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("refusing to replace a symlink or special file %q", relPath)
 		}
-		rec, err := preserveExisting()
+		rec, conflictPath, err := preserveExisting()
 		if err != nil {
 			return nil, err
 		}
-		return rec, movePath(tmpPath, localPath)
+		if err := movePath(tmpPath, localPath); err != nil {
+			_ = movePath(conflictPath, localPath)
+			return nil, err
+		}
+		return rec, nil
 	}
 
 	// File existed at scan time: re-verify immediately before replacing so an edit during transfer is preserved,
 	// and preserve existing regular-file permission bits (e.g. executable or private modes like 0700) on in-place replacement.
 	var conflictRec *models.ConflictRecord
+	var conflictPath string
 	var existingPerm fs.FileMode
 	var hasExistingPerm bool
 	if info, statErr := os.Lstat(localPath); errors.Is(statErr, os.ErrNotExist) {
@@ -1905,7 +1910,7 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 		}
 		if info.IsDir() {
 			var perr error
-			conflictRec, perr = preserveExisting()
+			conflictRec, conflictPath, perr = preserveExisting()
 			if perr != nil {
 				return nil, perr
 			}
@@ -1927,7 +1932,7 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 			}
 			if changed {
 				var perr error
-				conflictRec, perr = preserveExisting()
+				conflictRec, conflictPath, perr = preserveExisting()
 				if perr != nil {
 					return nil, perr
 				}
@@ -1941,7 +1946,11 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 		}
 	}
 	if conflictRec != nil {
-		return conflictRec, movePath(tmpPath, localPath)
+		if err := movePath(tmpPath, localPath); err != nil {
+			_ = movePath(conflictPath, localPath)
+			return nil, err
+		}
+		return conflictRec, nil
 	}
 	if err := os.Rename(tmpPath, localPath); err != nil {
 		return nil, err
