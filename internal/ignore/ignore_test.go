@@ -42,7 +42,10 @@ func TestPathFilterLoadsIcloudIgnore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := ignore.FromLocalDir(dir, []string{"*.tmp"}, nil)
+	f, err := ignore.FromLocalDir(dir, []string{"*.tmp"}, nil)
+	if err != nil {
+		t.Fatalf("FromLocalDir failed: %v", err)
+	}
 	if !f.IsIgnored("app.log") {
 		t.Error("expected *.log to be ignored")
 	}
@@ -54,6 +57,25 @@ func TestPathFilterLoadsIcloudIgnore(t *testing.T) {
 	}
 	if f.IsIgnored("readme.md") {
 		t.Error("expected readme.md not to be ignored")
+	}
+}
+
+func TestFromLocalDirErrorsOnUnreadableIcloudIgnore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses chmod 0000")
+	}
+	dir := t.TempDir()
+	igPath := filepath.Join(dir, ".icloudignore")
+	if err := os.WriteFile(igPath, []byte("secret.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(igPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(igPath, 0o644) }()
+
+	if _, err := ignore.FromLocalDir(dir, nil, nil); err == nil {
+		t.Fatal("expected error when .icloudignore exists but is unreadable")
 	}
 }
 

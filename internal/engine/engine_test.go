@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/engine"
@@ -1541,5 +1542,234 @@ func TestMakeConflictPathHandles250ByteFilenameWithoutHanging(t *testing.T) {
 	}
 	if err := os.Rename(longDir, cDir); err != nil {
 		t.Fatalf("rename dir to conflict path failed: %v", err)
+	}
+}
+
+func TestReplacedEmptySyncRootAtSamePathRefusesRemoteDeletion(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("important.txt", []byte("cloud-data"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unmounted drive / replaced empty mountpoint at the exact same pathname!
+	if err := os.Rename(localDir, filepath.Join(tmp, "iCloud-real-drive")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected error when local_dir filesystem identity changed (unmounted/replaced root)")
+	}
+	if _, ok := rem.files["important.txt"]; !ok {
+		t.Fatal("cloud file was deleted after sync root was replaced by an empty directory!")
+	}
+}
+
+func TestFailedKeepBothDownloadDoesNotDeleteRemoteOnRetry(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("item", []byte("remote-original"))
+	rem := &failingSubtreeRemote{fakeRemote: baseRem}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace tracked local file "item" with a directory containing a user file.
+	_ = os.Remove(filepath.Join(localDir, "item"))
+	_ = os.MkdirAll(filepath.Join(localDir, "item"), 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "item", "keep.txt"), []byte("user-dir-file"), 0o644)
+
+	// Run 1: Download of remote file "item" fails. Local dir "item" must remain untouched!
+	rem.failPath = "item"
+	res1, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.Errors) == 0 {
+		t.Fatal("expected download error for item")
+	}
+	if fi, lerr := os.Lstat(filepath.Join(localDir, "item")); lerr != nil || !fi.IsDir() {
+		t.Fatalf("local directory was moved aside despite failed download: fi=%v err=%v", fi, lerr)
+	}
+
+	// Run 2: Download succeeds; remote file MUST NOT be deleted, and both versions must survive!
+	rem.failPath = ""
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.DeletedRemote) != 0 {
+		t.Fatalf("remote original was deleted on retry: %+v", res2)
+	}
+	if string(baseRem.files["item"]) != "remote-original" {
+		t.Fatalf("remote original missing or altered: %q", baseRem.files["item"])
+	}
+	gotFile, err := os.ReadFile(filepath.Join(localDir, "item"))
+	if err != nil || string(gotFile) != "remote-original" {
+		t.Fatalf("downloaded remote file missing: err=%v data=%q", err, gotFile)
+	}
+}
+
+func TestSyncFailsOnUnreadableIcloudIgnore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses chmod 0000")
+	}
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "secret.env"), []byte("API_KEY=123"), 0o644)
+	igPath := filepath.Join(localDir, ".icloudignore")
+	_ = os.WriteFile(igPath, []byte("*.env\n"), 0o644)
+	if err := os.Chmod(igPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(igPath, 0o644) }()
+
+	rem := newFakeRemote()
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected RunSync to fail when .icloudignore is unreadable")
+	}
+	if _, uploaded := rem.files["secret.env"]; uploaded {
+		t.Fatal("ignored file secret.env was uploaded while .icloudignore was unreadable!")
+	}
+}
+
+func TestInitialSyncVerifiesContentOnEqualSizeAndMtime(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+
+	ts := time.Unix(1700000000, 0)
+	diffPath := filepath.Join(localDir, "diff.txt")
+	samePath := filepath.Join(localDir, "same.txt")
+	_ = os.WriteFile(diffPath, []byte("BBB"), 0o644)
+	_ = os.Chtimes(diffPath, ts, ts)
+	_ = os.WriteFile(samePath, []byte("CCC"), 0o644)
+	_ = os.Chtimes(samePath, ts, ts)
+
+	rem := newFakeRemote()
+	rem.addFile("diff.txt", []byte("AAA"))
+	rem.addFile("same.txt", []byte("CCC"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	eng := engine.New(cfg, st, rem)
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// diff.txt (AAA vs BBB) MUST produce a conflict copy preserving BBB and placing AAA at diff.txt.
+	if len(res.Conflicts) != 1 || res.Conflicts[0].OriginalPath != "diff.txt" {
+		t.Fatalf("expected exactly 1 conflict for diff.txt (and deduplication for same.txt), got conflicts=%+v", res.Conflicts)
+	}
+	gotDiff, _ := os.ReadFile(diffPath)
+	gotConflict, _ := os.ReadFile(filepath.Join(localDir, filepath.FromSlash(res.Conflicts[0].ConflictCopy)))
+	if string(gotDiff) != "AAA" || string(gotConflict) != "BBB" {
+		t.Fatalf("unexpected conflict contents: diff=%q conflict=%q", gotDiff, gotConflict)
+	}
+	// same.txt (CCC vs CCC) MUST be deduplicated cleanly with no conflict copy and recorded in baseline.
+	gotSame, _ := os.ReadFile(samePath)
+	if string(gotSame) != "CCC" {
+		t.Fatalf("same.txt altered: %q", gotSame)
+	}
+	all, _ := st.GetAll()
+	if _, ok := all["same.txt"]; !ok {
+		t.Fatal("same.txt missing from baseline after content-verified deduplication")
+	}
+}
+
+type closeStoreDuringDownloadRemote struct {
+	*fakeRemote
+	store *state.Store
+}
+
+func (r *closeStoreDuringDownloadRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if err := r.fakeRemote.DownloadFile(ctx, remote, destPath); err != nil {
+		return err
+	}
+	// Close the SQLite store right before commitTransferOutcome calls State.Upsert!
+	_ = r.store.Close()
+	return nil
+}
+
+func TestFailedStateUpsertReportsErrorInsteadOfSuccess(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("doc.txt", []byte("hello"))
+	rem := &closeStoreDuringDownloadRemote{fakeRemote: baseRem, store: st}
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Downloaded) != 0 {
+		t.Fatalf("transfer with failed SQLite Upsert must NOT be reported in Downloaded: %+v", res)
+	}
+	if len(res.Errors) == 0 {
+		t.Fatalf("expected Upsert failure to be recorded in Errors, got none: %+v", res)
 	}
 }

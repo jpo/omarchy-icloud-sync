@@ -39,8 +39,8 @@ func TestPlanSyncUntrackedAndConflicts(t *testing.T) {
 	if byPath["only-remote.txt"] != models.ActionDownload {
 		t.Errorf("only-remote.txt = %s, want download", byPath["only-remote.txt"])
 	}
-	if byPath["same.txt"] != models.ActionRecordOnly {
-		t.Errorf("same.txt = %s, want record_only", byPath["same.txt"])
+	if byPath["same.txt"] != models.ActionConflictKeepBoth {
+		t.Errorf("same.txt = %s, want conflict_keep_both (unverified initial sync)", byPath["same.txt"])
 	}
 	if byPath["diff.txt"] != models.ActionConflictKeepBoth {
 		t.Errorf("diff.txt = %s, want conflict_keep_both", byPath["diff.txt"])

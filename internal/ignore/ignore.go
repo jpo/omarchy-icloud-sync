@@ -3,6 +3,8 @@ package ignore
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -39,12 +41,19 @@ func New(ignorePatterns, includeFolders []string) *PathFilter {
 }
 
 // FromLocalDir builds a PathFilter combining config patterns and an optional .icloudignore file.
-func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) *PathFilter {
+// A missing .icloudignore is treated as optional; any other read error (e.g. EACCES, EIO) is returned
+// so sync never silently uploads files that .icloudignore intended to exclude.
+func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) (*PathFilter, error) {
 	patterns := make([]string, 0, len(ignorePatterns)+8)
 	patterns = append(patterns, ignorePatterns...)
 
 	ignoreFile := filepath.Join(localDir, ".icloudignore")
-	if data, err := os.ReadFile(ignoreFile); err == nil {
+	data, err := os.ReadFile(ignoreFile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("failed to read %s: %w", ignoreFile, err)
+		}
+	} else {
 		for _, line := range strings.Split(string(data), "\n") {
 			line = strings.TrimSpace(line)
 			if line != "" && !strings.HasPrefix(line, "#") {
@@ -52,7 +61,7 @@ func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) *Pat
 			}
 		}
 	}
-	return New(patterns, includeFolders)
+	return New(patterns, includeFolders), nil
 }
 
 // IsIgnored returns true if relPath (POSIX, no leading slash) should be ignored.

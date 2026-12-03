@@ -708,6 +708,16 @@ func canonicalDirPath(dir string) string {
 	return abs
 }
 
+func dirFSIdentity(info os.FileInfo) string {
+	if info == nil {
+		return ""
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	return ""
+}
+
 func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]state.SyncRecord, dryRun bool) (needRemoteAccountBind bool, err error) {
 	hasBaseline := len(baseline) > 0
 	canonDir := canonicalDirPath(localDir)
@@ -724,6 +734,11 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 		)
 	}
 
+	recordedDirID, hasDirID, err := e.State.GetMeta("sync_local_dir_id")
+	if err != nil {
+		return false, err
+	}
+
 	recordedAppleID, hasApple, err := e.State.GetMeta("sync_apple_id")
 	if err != nil {
 		return false, err
@@ -735,25 +750,33 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 		)
 	}
 
-	// Guard against missing/unmounted/unrelated local root when baseline already tracks items!
-	if hasBaseline {
-		info, statErr := os.Stat(localDir)
+	var curDirID string
+	if info, statErr := os.Stat(localDir); statErr == nil && info.IsDir() {
+		curDirID = dirFSIdentity(info)
+	} else if hasBaseline {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, fmt.Errorf(
+				"%w: local sync root %q does not exist while state database %s tracks existing files; refusing to recreate an empty directory and delete cloud files",
+				models.ErrICloudSync, localDir, e.State.DBPath,
+			)
+		}
 		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return false, fmt.Errorf(
-					"%w: local sync root %q does not exist while state database %s tracks existing files; refusing to recreate an empty directory and delete cloud files",
-					models.ErrICloudSync, localDir, e.State.DBPath,
-				)
-			}
 			return false, statErr
 		}
-		if !info.IsDir() {
-			return false, fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, localDir)
+		return false, fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, localDir)
+	}
+
+	// Guard against missing/unmounted/replaced/unrelated local root when baseline already tracks items!
+	if hasBaseline {
+		if hasDirID && recordedDirID != "" && curDirID != "" && recordedDirID != curDirID {
+			return false, fmt.Errorf(
+				"%w: local sync root %q filesystem identity changed (%s -> %s); refusing to sync an unmounted or replaced directory and delete cloud files",
+				models.ErrICloudSync, localDir, recordedDirID, curDirID,
+			)
 		}
-		// Upgrading an existing populated DB without sync_local_dir: never accept a bare shared
-		// folder name (like "Documents") as proof of identity. Require a tracked file matching
-		// recorded size/checksum (or all tracked non-generic folders if baseline has zero files).
-		if !hasDir || recordedDir == "" {
+		// Upgrading an existing populated DB without sync_local_dir or sync_local_dir_id: never accept
+		// an empty directory or bare shared folder name (like "Documents") as proof of identity.
+		if !hasDir || recordedDir == "" || !hasDirID || recordedDirID == "" {
 			hasTrackedFiles := false
 			for _, rec := range baseline {
 				if rec.ItemType == models.ItemTypeFile {
@@ -801,7 +824,7 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 			}
 			if !matched {
 				return false, fmt.Errorf(
-					"%w: state database %s tracks existing files without a bound local_dir, and no verified tracked file exists in %q; refusing to bind to an unrelated or empty directory",
+					"%w: state database %s tracks existing files without a bound local_dir identity, and no verified tracked file exists in %q; refusing to bind to an unmounted, unrelated, or empty directory",
 					models.ErrICloudSync, e.State.DBPath, localDir,
 				)
 			}
@@ -816,6 +839,11 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 	if !dryRun {
 		if !hasDir || recordedDir == "" {
 			if err := e.State.SetMeta("sync_local_dir", canonDir); err != nil {
+				return false, err
+			}
+		}
+		if curDirID != "" && (!hasDirID || recordedDirID == "") {
+			if err := e.State.SetMeta("sync_local_dir_id", curDirID); err != nil {
 				return false, err
 			}
 		}
@@ -896,7 +924,10 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		return nil, err
 	}
 
-	pathFilter := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
+	pathFilter, err := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
+	if err != nil {
+		return nil, err
+	}
 	filterSig := pathFilter.Signature()
 	prevFilterSig, hasFilterSig, err := e.State.GetMeta("filter_signature")
 	if err != nil {
@@ -1456,7 +1487,7 @@ func (e *Engine) executePlan(
 				slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
 				result.Errors = append(result.Errors, models.ItemNote{RelPath: action.RelPath, Message: err.Error()})
 			} else {
-				e.commitTransferOutcome(outcome, result)
+				err = e.commitTransferOutcome(outcome, result)
 			}
 			if progress != nil && progress.OnActionDone != nil {
 				progress.OnActionDone(completed, total, action, err)
@@ -1507,14 +1538,15 @@ func (e *Engine) executePlan(
 
 		for jr := range results {
 			completed++
-			if jr.err != nil {
-				slog.Error("sync action failed", "action", jr.action.Kind, "path", jr.action.RelPath, "err", jr.err)
-				result.Errors = append(result.Errors, models.ItemNote{RelPath: jr.action.RelPath, Message: jr.err.Error()})
+			doneErr := jr.err
+			if doneErr != nil {
+				slog.Error("sync action failed", "action", jr.action.Kind, "path", jr.action.RelPath, "err", doneErr)
+				result.Errors = append(result.Errors, models.ItemNote{RelPath: jr.action.RelPath, Message: doneErr.Error()})
 			} else {
-				e.commitTransferOutcome(jr.outcome, result)
+				doneErr = e.commitTransferOutcome(jr.outcome, result)
 			}
 			if progress != nil && progress.OnActionDone != nil {
-				progress.OnActionDone(completed, total, jr.action, jr.err)
+				progress.OnActionDone(completed, total, jr.action, doneErr)
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -1755,6 +1787,18 @@ func (e *Engine) runTransferIO(
 			mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
 			_ = os.Chtimes(tmpPath, mt, mt)
 		}
+		// Capture stat and SHA-256 from the staged temp file BEFORE publishing so an immediate
+		// post-publish local edit is never falsely recorded as already synced.
+		stagedSt, err := os.Lstat(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return transferOutcome{}, err
+		}
+		stagedSHA, err := ComputeSHA256(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return transferOutcome{}, err
+		}
 		// Re-check destination AFTER transfer completes using atomic no-clobber placement so a
 		// file created or edited locally during download is preserved as a conflict copy.
 		conflictRec, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, action.LocalItem, expectedSHA)
@@ -1762,15 +1806,7 @@ func (e *Engine) runTransferIO(
 			_ = os.Remove(tmpPath)
 			return transferOutcome{}, err
 		}
-		st, err := os.Lstat(localPath)
-		if err != nil {
-			return transferOutcome{}, err
-		}
-		sha, err := ComputeSHA256(localPath)
-		if err != nil {
-			return transferOutcome{}, err
-		}
-		rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, st, &sha)
+		rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, stagedSt, &stagedSHA)
 		if conflictRec != nil {
 			return transferOutcome{record: &rec, conflict: conflictRec}, nil
 		}
@@ -1819,60 +1855,104 @@ func (e *Engine) runTransferIO(
 				},
 			}, nil
 		}
+
+		if action.RemoteItem.ItemType == models.ItemTypeFolder {
+			conflictRel := ""
+			movedPath := ""
+			if info, err := os.Lstat(localPath); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return transferOutcome{}, fmt.Errorf("refusing to move symlink %q during conflict", relPath)
+				}
+				conflictPath := MakeConflictPath(localPath)
+				if err := movePath(localPath, conflictPath); err != nil {
+					return transferOutcome{}, err
+				}
+				movedPath = conflictPath
+				if r, err := filepath.Rel(localDir, conflictPath); err == nil {
+					conflictRel = filepath.ToSlash(r)
+				}
+			}
+			if err := mkdirAllUnderRoot(localDir, relPath); err != nil {
+				if movedPath != "" {
+					_ = movePath(movedPath, localPath)
+				}
+				return transferOutcome{}, err
+			}
+			st, err := os.Lstat(localPath)
+			if err != nil {
+				return transferOutcome{}, err
+			}
+			rec := buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)
+			return transferOutcome{
+				record:   &rec,
+				conflict: &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel},
+			}, nil
+		}
+
+		// Remote is a file: stage and verify download BEFORE moving localPath aside so a
+		// failed download never leaves localPath absent and causes remote deletion on retry.
+		if parentRel != "." && parentRel != "" {
+			if err := mkdirAllUnderRoot(localDir, parentRel); err != nil {
+				return transferOutcome{}, err
+			}
+		}
+		tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
+		dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
+		if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return transferOutcome{}, err
+		}
+		if action.RemoteItem.Mtime > 0 {
+			mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
+			_ = os.Chtimes(tmpPath, mt, mt)
+		}
+		stagedSt, err := os.Lstat(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return transferOutcome{}, err
+		}
+		stagedSHA, err := ComputeSHA256(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return transferOutcome{}, err
+		}
+
 		conflictRel := ""
-		if info, err := os.Lstat(localPath); err == nil {
+		movedPath := ""
+		if info, statErr := os.Lstat(localPath); statErr == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(tmpPath)
 				return transferOutcome{}, fmt.Errorf("refusing to move symlink %q during conflict", relPath)
+			}
+			// Content-verified deduplication: if local is a regular file with the exact same
+			// SHA-256 as the downloaded remote copy, record the shared baseline without creating
+			// a duplicate .conflict-* copy.
+			if info.Mode().IsRegular() {
+				if localSHA, shaErr := ComputeSHA256(localPath); shaErr == nil && localSHA == stagedSHA {
+					_ = os.Remove(tmpPath)
+					rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, info, &localSHA)
+					return transferOutcome{record: &rec}, nil
+				}
 			}
 			conflictPath := MakeConflictPath(localPath)
 			if err := movePath(localPath, conflictPath); err != nil {
+				_ = os.Remove(tmpPath)
 				return transferOutcome{}, err
 			}
+			movedPath = conflictPath
 			if r, err := filepath.Rel(localDir, conflictPath); err == nil {
 				conflictRel = filepath.ToSlash(r)
 			}
 		}
 
-		var rec state.SyncRecord
-		if action.RemoteItem.ItemType == models.ItemTypeFolder {
-			if err := mkdirAllUnderRoot(localDir, relPath); err != nil {
-				return transferOutcome{}, err
+		if _, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, nil, ""); err != nil {
+			_ = os.Remove(tmpPath)
+			if movedPath != "" {
+				_ = movePath(movedPath, localPath)
 			}
-			st, err := os.Lstat(localPath)
-			if err != nil {
-				return transferOutcome{}, err
-			}
-			rec = buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)
-		} else {
-			if parentRel != "." && parentRel != "" {
-				if err := mkdirAllUnderRoot(localDir, parentRel); err != nil {
-					return transferOutcome{}, err
-				}
-			}
-			tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
-			dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
-			if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
-				_ = os.Remove(tmpPath)
-				return transferOutcome{}, err
-			}
-			if action.RemoteItem.Mtime > 0 {
-				mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
-				_ = os.Chtimes(tmpPath, mt, mt)
-			}
-			if _, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, nil, ""); err != nil {
-				_ = os.Remove(tmpPath)
-				return transferOutcome{}, err
-			}
-			st, err := os.Lstat(localPath)
-			if err != nil {
-				return transferOutcome{}, err
-			}
-			sha, err := ComputeSHA256(localPath)
-			if err != nil {
-				return transferOutcome{}, err
-			}
-			rec = buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, st, &sha)
+			return transferOutcome{}, err
 		}
+		rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, stagedSt, &stagedSHA)
 		return transferOutcome{
 			record:   &rec,
 			conflict: &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel},
@@ -1908,10 +1988,15 @@ func (e *Engine) runTransferIO(
 	}
 }
 
-func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.SyncResult) {
+func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.SyncResult) error {
 	if outcome.record != nil {
 		if err := e.State.Upsert(*outcome.record); err != nil {
 			slog.Error("failed to persist baseline record", "path", outcome.record.RelPath, "err", err)
+			result.Errors = append(result.Errors, models.ItemNote{
+				RelPath: outcome.record.RelPath,
+				Message: fmt.Sprintf("failed to persist baseline record: %v", err),
+			})
+			return err
 		}
 	}
 	if outcome.uploaded != "" {
@@ -1926,6 +2011,7 @@ func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.S
 	if outcome.skipped != nil {
 		result.Skipped = append(result.Skipped, *outcome.skipped)
 	}
+	return nil
 }
 
 func (e *Engine) executeAction(
@@ -2075,8 +2161,7 @@ func (e *Engine) executeAction(
 		if err != nil {
 			return err
 		}
-		e.commitTransferOutcome(out, result)
-		return nil
+		return e.commitTransferOutcome(out, result)
 	}
 }
 

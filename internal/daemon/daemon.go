@@ -334,7 +334,10 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 	if err != nil {
 		localRoot = d.Config.LocalDir
 	}
-	pathFilter := ignore.FromLocalDir(localRoot, d.Config.IgnorePatterns, d.Config.IncludeFolders)
+	pathFilter, err := ignore.FromLocalDir(localRoot, d.Config.IgnorePatterns, d.Config.IncludeFolders)
+	if err != nil {
+		return err
+	}
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {

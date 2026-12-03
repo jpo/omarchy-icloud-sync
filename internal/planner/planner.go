@@ -230,23 +230,14 @@ func PlanSync(
 						RemoteItem: remote,
 					})
 				} else if local.ItemType == models.ItemTypeFile && remote.ItemType == models.ItemTypeFile {
-					sameSize := local.Size == remote.Size
-					sameMtime := math.Abs(local.Mtime-remote.Mtime) <= MtimeToleranceSeconds
-					if sameSize && sameMtime {
-						actions = append(actions, models.SyncAction{
-							Kind:       models.ActionRecordOnly,
-							RelPath:    relPath,
-							ItemType:   models.ItemTypeFile,
-							Reason:     "identical metadata on initial sync",
-							LocalItem:  local,
-							RemoteItem: remote,
-						})
-					} else {
-						actions = append(actions, resolveFileConflict(
-							relPath, local, remote, opts.ConflictPolicy,
-							"both sides have untracked file with differing metadata",
-						))
-					}
+					// Remote listings do not expose a content hash, so equal size + close mtime cannot
+					// prove identical contents on initial sync. Route through the configured conflict
+					// policy; keep-both verifies exact SHA-256 against the staged download and deduplicates
+					// without creating a conflict copy if bytes actually match.
+					actions = append(actions, resolveFileConflict(
+						relPath, local, remote, opts.ConflictPolicy,
+						"both sides have untracked file; content verification required",
+					))
 				} else if local.ItemType == models.ItemTypeFile && remote.ItemType == models.ItemTypeFolder {
 					actions = append(actions, models.SyncAction{
 						Kind:       models.ActionConflictKeepBoth,
