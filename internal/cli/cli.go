@@ -314,20 +314,30 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid configuration: %w", err)
 			}
-			// Never recreate a missing local_dir if state.db already tracks synced items;
-			// doing so would bypass the missing-root guard on the next sync.
+			// Never recreate a missing local_dir if state.db already tracks synced items
+			// (or exists and cannot be read/verified); fail closed to protect the missing-root guard.
 			shouldCreateDir := true
 			if _, statErr := os.Stat(cfg.LocalDir); errors.Is(statErr, os.ErrNotExist) {
 				dbPath := config.GetStateDBPath()
 				if _, dbErr := os.Stat(dbPath); dbErr == nil {
-					if st, openErr := state.Open(dbPath); openErr == nil {
+					st, openErr := state.Open(dbPath)
+					if openErr != nil {
+						shouldCreateDir = false
+						fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be opened (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, openErr)
+					} else {
 						files, folders, countErr := st.CountItems()
 						_ = st.Close()
-						if countErr == nil && (files+folders) > 0 {
+						if countErr != nil {
+							shouldCreateDir = false
+							fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be read (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, countErr)
+						} else if (files + folders) > 0 {
 							shouldCreateDir = false
 							fmt.Fprintf(out, "Warning: local_dir %s does not exist while state.db tracks %d item(s); refusing to recreate an empty directory.\n", cfg.LocalDir, files+folders)
 						}
 					}
+				} else if !errors.Is(dbErr, os.ErrNotExist) {
+					shouldCreateDir = false
+					fmt.Fprintf(out, "Warning: local_dir %s does not exist and state.db could not be checked (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, dbErr)
 				}
 			}
 			if shouldCreateDir {

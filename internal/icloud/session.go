@@ -75,6 +75,7 @@ type Session struct {
 	cleared            bool
 	hasPersisted       bool
 	pendingRotation    bool
+	deferPersistence   bool
 	generation         string
 	homeURL        string
 	clientID       string
@@ -291,15 +292,16 @@ func (s *Session) saveLocked() error {
 	return nil
 }
 
-// PrepareNewGeneration stages a fresh session generation in memory and clears stale in-memory
-// auth tokens without modifying disk until the first real authentication response arrives.
-// Once persisted on that response, any stale daemon holding an older generation refuses to overwrite it.
+// PrepareNewGeneration stages a fresh session generation in memory and defers disk writes
+// until CommitLogin is called after authentication completes. If login fails midway (e.g. HTTP 503
+// after an initial bootstrap response), the previous cached session on disk remains untouched.
 func (s *Session) PrepareNewGeneration() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.generation = uuid.New().String()
 	s.pendingRotation = true
+	s.deferPersistence = true
 	s.cleared = false
 	s.clearGen = getSessionClearGen(s.sessionDir)
 	delete(s.data, "session_token")
@@ -307,6 +309,16 @@ func (s *Session) PrepareNewGeneration() {
 	delete(s.data, "scnt")
 	delete(s.data, "session_id")
 	delete(s.data, "grant_code")
+}
+
+// CommitLogin atomically persists the staged login session and rotated generation to disk,
+// fencing off any stale daemon holding a previous generation.
+func (s *Session) CommitLogin() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.deferPersistence = false
+	return s.saveLocked()
 }
 
 // ClientID returns the stable session client UUID.
@@ -578,7 +590,7 @@ func (s *Session) absorbResponse(respURL *url.URL, resp *http.Response) {
 		changed = true
 	}
 
-	if changed || (s.pendingRotation && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 500) {
+	if changed && !s.deferPersistence {
 		_ = s.saveLocked()
 	}
 }

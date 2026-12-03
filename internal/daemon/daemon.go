@@ -280,13 +280,28 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 
 // RunForever starts the recursive fsnotify watcher and runs the debounce + polling loop until stopped.
 func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error {
-	// Never recreate a missing local sync root when the state DB already tracks synced items;
-	// doing so would bypass the engine's missing-root guard and trigger remote deletions.
+	// Never recreate a missing local sync root when the state DB already tracks synced items
+	// or exists and cannot be opened/counted (fail closed so a DB read error never bypasses the guard).
 	if _, statErr := os.Stat(d.StateDBPath); statErr == nil {
-		if st, openErr := state.Open(d.StateDBPath); openErr == nil {
+		st, openErr := state.Open(d.StateDBPath)
+		if openErr != nil {
+			if _, dirErr := os.Stat(d.Config.LocalDir); errors.Is(dirErr, os.ErrNotExist) {
+				return fmt.Errorf(
+					"%w: local sync root %q does not exist and state database %s could not be opened (%v); refusing to recreate an empty directory",
+					models.ErrICloudSync, d.Config.LocalDir, d.StateDBPath, openErr,
+				)
+			}
+		} else {
 			files, folders, countErr := st.CountItems()
 			_ = st.Close()
-			if countErr == nil && (files+folders) > 0 {
+			if countErr != nil {
+				if _, dirErr := os.Stat(d.Config.LocalDir); errors.Is(dirErr, os.ErrNotExist) {
+					return fmt.Errorf(
+						"%w: local sync root %q does not exist and state database %s could not be read (%v); refusing to recreate an empty directory",
+						models.ErrICloudSync, d.Config.LocalDir, d.StateDBPath, countErr,
+					)
+				}
+			} else if (files + folders) > 0 {
 				info, dirErr := os.Stat(d.Config.LocalDir)
 				if dirErr != nil {
 					if errors.Is(dirErr, os.ErrNotExist) {
@@ -301,6 +316,13 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 					return fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, d.Config.LocalDir)
 				}
 			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		if _, dirErr := os.Stat(d.Config.LocalDir); errors.Is(dirErr, os.ErrNotExist) {
+			return fmt.Errorf(
+				"%w: local sync root %q does not exist and state database %s could not be checked (%v); refusing to recreate an empty directory",
+				models.ErrICloudSync, d.Config.LocalDir, d.StateDBPath, statErr,
+			)
 		}
 	}
 	if _, err := os.Stat(d.Config.LocalDir); errors.Is(err, os.ErrNotExist) {

@@ -474,14 +474,27 @@ func suppressUnsafeFolderDeletes(
 		}
 	}
 
-	// Track local folders being moved aside by a type-mismatch conflict (local folder vs remote file)
-	// so we don't try to upload their moved descendants in the same pass.
-	movedLocalFolders := make([]string, 0)
+	// Track local folders being moved aside by a keep-both conflict (either local folder vs
+	// remote file, OR both sides replaced a tracked file with folders). Once moved aside into a
+	// conflict copy, their old local descendants no longer exist at relPath:
+	// - uploads/mkdirs of moved descendants must be skipped;
+	// - record_only/conflict actions for remote descendants must download/mkdir fresh instead
+	//   of marking a now-missing local child as synced (which would delete it on the next sync!).
+	movedLocalFolders := make(map[string]models.ItemType)
 	for _, a := range actions {
-		if a.Kind == models.ActionConflictKeepBoth && a.ItemType == models.ItemTypeFile &&
+		if a.Kind == models.ActionConflictKeepBoth &&
 			a.LocalItem != nil && a.LocalItem.ItemType == models.ItemTypeFolder {
-			movedLocalFolders = append(movedLocalFolders, a.RelPath+"/")
+			movedLocalFolders[a.RelPath+"/"] = a.ItemType
 		}
+	}
+
+	movedAncestorRemoteType := func(relPath string) (models.ItemType, bool) {
+		for pfx, remType := range movedLocalFolders {
+			if strings.HasPrefix(relPath, pfx) {
+				return remType, true
+			}
+		}
+		return "", false
 	}
 
 	filtered := actions[:0]
@@ -496,16 +509,23 @@ func suppressUnsafeFolderDeletes(
 				continue
 			}
 		}
-		if len(movedLocalFolders) > 0 && (a.Kind == models.ActionUpload || a.Kind == models.ActionMkdirRemote) {
-			skip := false
-			for _, pfx := range movedLocalFolders {
-				if strings.HasPrefix(a.RelPath, pfx) {
-					skip = true
-					break
-				}
-			}
-			if skip {
+		if remParentType, moved := movedAncestorRemoteType(a.RelPath); moved {
+			switch a.Kind {
+			case models.ActionUpload, models.ActionMkdirRemote, models.ActionDeleteLocal:
 				continue
+			case models.ActionRecordOnly, models.ActionConflictKeepBoth, models.ActionDownload, models.ActionMkdirLocal:
+				if remParentType != models.ItemTypeFolder || a.RemoteItem == nil {
+					continue
+				}
+				if a.RemoteItem.ItemType == models.ItemTypeFolder {
+					a.Kind = models.ActionMkdirLocal
+					a.ItemType = models.ItemTypeFolder
+				} else {
+					a.Kind = models.ActionDownload
+					a.ItemType = models.ItemTypeFile
+				}
+				a.LocalItem = nil
+				a.Reason = "remote descendant of conflicted folder"
 			}
 		}
 		filtered = append(filtered, a)

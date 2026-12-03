@@ -87,6 +87,11 @@ type DriveNode struct {
 	Data map[string]any
 }
 
+func (n *DriveNode) HasRawName() bool {
+	name, _ := n.Data["name"].(string)
+	return name != ""
+}
+
 func (n *DriveNode) Name() string {
 	name, _ := n.Data["name"].(string)
 	if name == "" {
@@ -625,6 +630,9 @@ func (a *DriveAdapter) ListDir(ctx context.Context, relPath string) ([]models.Re
 		if child.Type() == "unknown" {
 			return nil, fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
 		}
+		if !child.HasRawName() {
+			return nil, fmt.Errorf("incomplete remote item metadata (missing name) for %q", child.DrivewsID())
+		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
 			slog.Warn("skipping remote item with unsafe name", "name", name)
@@ -663,6 +671,9 @@ func (a *DriveAdapter) ListRootEntries(ctx context.Context, pathFilter *ignore.P
 		}
 		if child.Type() == "unknown" {
 			return nil, fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
+		}
+		if !child.HasRawName() {
+			return nil, fmt.Errorf("incomplete remote item metadata (missing name) for %q", child.DrivewsID())
 		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
@@ -704,6 +715,9 @@ func (a *DriveAdapter) ListDirectChildren(ctx context.Context, relPath string, p
 		}
 		if child.Type() == "unknown" {
 			return nil, fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
+		}
+		if !child.HasRawName() {
+			return nil, fmt.Errorf("incomplete remote item metadata (missing name) for %q", child.DrivewsID())
 		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
@@ -914,6 +928,9 @@ func (a *DriveAdapter) ingestRawChildren(
 		}
 		if child.Type() == "unknown" {
 			return fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
+		}
+		if !child.HasRawName() {
+			return fmt.Errorf("incomplete remote item metadata (missing name) for %q", child.DrivewsID())
 		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
@@ -1233,46 +1250,15 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 		return nil
 	}
 
-	// If Apple omitted "size" on a metadata-only sentinel file (e.g. .localized / .WorkflowHiddenFile),
-	// try download/by_id once before retrying; a 400/500 with missing size means no asset blob exists (0 bytes).
-	if sz == nil {
-		dlURL, _, err := a.getDownloadURL(ctx, node)
-		if err != nil {
-			var apiErr *APIError
-			if errors.As(err, &apiErr) && (apiErr.StatusCode == 400 || apiErr.StatusCode == 500) {
-				slog.Debug("treating sizeless remote file with no asset blob as empty file", "path", remote.RelPath, "status", apiErr.StatusCode)
-				if wErr := os.WriteFile(tmpPath, nil, 0o644); wErr != nil {
-					return wErr
-				}
-				if rErr := os.Rename(tmpPath, destPath); rErr != nil {
-					_ = os.Remove(tmpPath)
-					return rErr
-				}
-				return nil
-			}
-			return err
-		}
-		_, err = withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
-			return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath, nil)
-		})
-		if err != nil {
-			_ = os.Remove(tmpPath)
-			return err
-		}
-		if err := os.Rename(tmpPath, destPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return err
-		}
-		return nil
-	}
-
+	// Always require a valid asset lookup and download when size is omitted or > 0;
+	// never fabricate a 0-byte file on HTTP 400/500 lookup errors.
 	_, err := withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
 		dlURL, isPackage, err := a.getDownloadURL(ctx, node)
 		if err != nil {
 			return struct{}{}, err
 		}
 		var expectedSize *int64
-		if !isPackage {
+		if !isPackage && sz != nil {
 			expectedSize = sz
 		}
 		return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath, expectedSize)
@@ -1607,11 +1593,8 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 	}
 
 	matchesCommitted := func(n *DriveNode) bool {
-		if n == nil {
+		if n == nil || committedDocID == "" {
 			return false
-		}
-		if committedDocID == "" {
-			return true
 		}
 		return n.DocwsID() == committedDocID || strings.HasSuffix(n.DrivewsID(), "::"+committedDocID)
 	}
@@ -1687,7 +1670,10 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 	if err := json.Unmarshal(body, &uploadEntries); err != nil || len(uploadEntries) == 0 {
 		return "", fmt.Errorf("unexpected upload/web response: %s", parseErrorReason(body, "invalid JSON payload"))
 	}
-	docID := uploadEntries[0].DocumentID
+	docID := strings.TrimSpace(uploadEntries[0].DocumentID)
+	if docID == "" {
+		return "", fmt.Errorf("unexpected upload/web response: missing document_id")
+	}
 	contentURL := uploadEntries[0].URL
 	if err := a.validateTransferURL(contentURL); err != nil {
 		return "", err

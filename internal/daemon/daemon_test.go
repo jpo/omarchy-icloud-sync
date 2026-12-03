@@ -181,3 +181,28 @@ func TestDaemonStartupRefusesToRecreateMissingBoundRoot(t *testing.T) {
 		t.Fatalf("daemon should not contact remote when bound root is missing; calls=%d", remoteCalled.Load())
 	}
 }
+
+func TestDaemonFailsClosedWhenStateDBUnreadable(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	// Write invalid/corrupt state.db so state.Open fails.
+	if err := os.WriteFile(dbPath, []byte("corrupt-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: dbPath,
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", time.Hour),
+	})
+
+	if err := d.RunForever(context.Background(), false); err == nil {
+		t.Fatal("expected daemon RunForever to fail closed when state.db is unreadable and localDir is missing")
+	}
+	if _, statErr := os.Stat(localDir); !os.IsNotExist(statErr) {
+		t.Fatalf("daemon recreated missing localDir despite unreadable state.db: %v", statErr)
+	}
+}

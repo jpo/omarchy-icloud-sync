@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jpo/icloud-sync/internal/engine"
 	"github.com/jpo/icloud-sync/internal/ignore"
@@ -47,7 +48,7 @@ func TestSecurityPathSegmentFiltering(t *testing.T) {
 		}
 	}
 
-	// Verify DriveAdapter filters out "..", ".", drivewsid fallback "..", and traversal via extension
+	// Verify DriveAdapter filters out "..", ".", and traversal via extension
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode([]map[string]any{
@@ -56,7 +57,6 @@ func TestSecurityPathSegmentFiltering(t *testing.T) {
 				"type":      "FOLDER",
 				"items": []map[string]any{
 					{"drivewsid": "FILE::com.apple.CloudDocs::1", "name": "..", "type": "FILE"},
-					{"drivewsid": "..", "name": "", "type": "FILE"},
 					{"drivewsid": "FILE::com.apple.CloudDocs::2", "name": ".", "type": "FILE"},
 					{"drivewsid": "FILE::com.apple.CloudDocs::3", "name": "evil", "extension": "../pwn", "type": "FILE"},
 					{"drivewsid": "FILE::com.apple.CloudDocs::4", "name": "safe", "extension": "txt", "type": "FILE"},
@@ -286,7 +286,8 @@ func TestPlainLoginGenerationRotationBlocksStaleDaemon(t *testing.T) {
 	r1, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-old", RequestOptions{})
 	_ = r1.Body.Close()
 
-	// Plain login (WITHOUT ClearSessionCache) loads existing session, then srpLogin calls PrepareNewGeneration().
+	// Plain login (WITHOUT ClearSessionCache) loads existing session, then srpLogin calls PrepareNewGeneration()
+	// and CommitLogin() once authentication succeeds.
 	sNew, err := NewSession("user@icloud.com", sessDir, srv.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -295,6 +296,9 @@ func TestPlainLoginGenerationRotationBlocksStaleDaemon(t *testing.T) {
 	sNew.PrepareNewGeneration()
 	r2, _ := sNew.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-new", RequestOptions{})
 	_ = r2.Body.Close()
+	if err := sNew.CommitLogin(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Delayed response on stale daemon attempts to save tok-stale — MUST NOT overwrite tok-new!
 	r3, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-stale", RequestOptions{})
@@ -306,6 +310,58 @@ func TestPlainLoginGenerationRotationBlocksStaleDaemon(t *testing.T) {
 	}
 	if got := sCheck.GetData("session_token"); got != "tok-new" {
 		t.Fatalf("stale daemon overwrote plain login session: got %q, want tok-new", got)
+	}
+}
+
+func TestFailedMidLoginPreservesPreviousCachedToken(t *testing.T) {
+	sessDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/seed":
+			w.Header().Set("X-Apple-Session-Token", "tok-existing")
+			w.WriteHeader(http.StatusOK)
+		case "/appleauth/auth/authorize/signin":
+			http.SetCookie(w, &http.Cookie{Name: "aasp", Value: "bootstrap-cookie", Path: "/"})
+			w.WriteHeader(http.StatusOK)
+		case "/appleauth/auth/signin/init":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"reason":"service unavailable"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Seed existing valid session on disk.
+	sSeed, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AllowTestHTTPForSession(sSeed)
+	r, err := sSeed.Do(context.Background(), http.MethodGet, srv.URL+"/seed", RequestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+
+	// Start a fresh password login where authorize/signin returns 200 but signin/init fails with 503.
+	client, err := NewClient("user@icloud.com", sessDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AllowTestHTTPForSession(client.session)
+	client.authEndpoint = srv.URL + "/appleauth/auth"
+	if err := client.srpLogin(context.Background(), "password"); err == nil {
+		t.Fatal("expected srpLogin to fail on HTTP 503 from signin/init")
+	}
+
+	// Reload from disk: previous cached token MUST still be intact!
+	sCheck, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sCheck.GetData("session_token"); got != "tok-existing" {
+		t.Fatalf("failed mid-login discarded previous cached token: got %q, want tok-existing", got)
 	}
 }
 
@@ -529,4 +585,113 @@ func TestConcurrentFolderRefreshesDoNotRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestSizelessDownloadLookupHTTP500FailsInsteadOfPublishingEmptyFile(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{
+							"drivewsid": "FILE::com.apple.CloudDocs::f1",
+							"docwsid":   "f1",
+							"name":      "nosize",
+							"extension": "txt",
+							"type":      "FILE",
+							"zone":      "com.apple.CloudDocs",
+						},
+					},
+				},
+			})
+		case "/ws/com.apple.CloudDocs/download/by_id":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"reason":"internal error"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	dest := filepath.Join(t.TempDir(), "nosize.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := adapter.DownloadFile(ctx, models.RemoteItem{RelPath: "nosize.txt", ItemType: models.ItemTypeFile}, dest); err == nil {
+		t.Fatal("expected error when download/by_id returned HTTP 500 for sizeless item")
+	}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Fatalf("HTTP 500 lookup should not publish an empty file at %s", dest)
+	}
+}
+
+func TestNamelessRemoteItemFailsListingInsteadOfFallingBackToID(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+				"type":      "FOLDER",
+				"items": []map[string]any{
+					{"drivewsid": "FILE::com.apple.CloudDocs::123", "type": "FILE"}, // valid type + ID, missing name!
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	if _, err := adapter.ListRootEntries(context.Background(), ignore.New(nil, nil)); err == nil {
+		t.Fatal("expected error for nameless remote item in ListRootEntries")
+	}
+	if _, err := adapter.ListTree(context.Background(), ignore.New(nil, nil), engine.ListTreeOptions{}); err == nil {
+		t.Fatal("expected error for nameless remote item in ListTree")
+	}
+}
+
+func TestUploadRejectsEmptyDocumentIDAllocation(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items":     []any{},
+				},
+			})
+		case "/ws/com.apple.CloudDocs/upload/web":
+			// Omit document_id!
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"document_id": "", "url": srv.URL + "/upload-content"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	cookieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-VALIDATE", Value: "t=tok:end", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cookieSrv.Close()
+	if r, err := adapter.Client.Session().Do(context.Background(), http.MethodGet, cookieSrv.URL, RequestOptions{}); err == nil {
+		_ = r.Body.Close()
+	}
+
+	localFile := filepath.Join(t.TempDir(), "new.txt")
+	_ = os.WriteFile(localFile, []byte("hello"), 0o644)
+	if _, err := adapter.UploadFile(context.Background(), "new.txt", localFile, nil); err == nil {
+		t.Fatal("expected error when upload/web omitted document_id")
+	}
 }

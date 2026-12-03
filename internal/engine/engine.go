@@ -552,39 +552,68 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 	return dest, nil
 }
 
-// MakeConflictPath generates a unique non-colliding conflict copy path beside localPath.
+// MakeConflictPath generates a unique non-colliding conflict copy path beside localPath,
+// staying safely below Linux NAME_MAX (255 bytes) even for 250-byte filenames.
 func MakeConflictPath(localPath string) string {
+	const maxConflictAttempts = 1000
 	host, err := os.Hostname()
 	if err != nil || host == "" {
 		host = "linux"
 	} else {
 		host = strings.SplitN(host, ".", 2)[0]
 	}
+	host = truncateTrashName(host, false, 32)
 	stamp := time.Now().UTC().Format("20060102-150405")
+	suffix := fmt.Sprintf(".conflict-%s-%s", host, stamp)
 	parent := filepath.Dir(localPath)
 	baseName := filepath.Base(localPath)
 
 	info, statErr := os.Lstat(localPath)
 	if statErr == nil && info.IsDir() {
-		base := fmt.Sprintf("%s.conflict-%s-%s", baseName, host, stamp)
+		// Reserve room for suffix + "-1000" well under 255-byte NAME_MAX.
+		maxStem := 240 - len(suffix)
+		if maxStem < 16 {
+			maxStem = 16
+		}
+		trimmedBase := truncateTrashName(baseName, false, maxStem)
+		base := trimmedBase + suffix
 		candidate := filepath.Join(parent, base)
-		for idx := 1; ; idx++ {
-			if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+		for idx := 1; idx <= maxConflictAttempts; idx++ {
+			_, lerr := os.Lstat(candidate)
+			if errors.Is(lerr, os.ErrNotExist) {
 				return candidate
+			}
+			if lerr != nil {
+				break
 			}
 			candidate = filepath.Join(parent, fmt.Sprintf("%s-%d", base, idx))
 		}
+		return filepath.Join(parent, truncateTrashName(baseName, false, 160)+"-conflict-"+uuid.New().String())
 	}
 
 	stem, ext := splitStemExt(baseName)
-	base := fmt.Sprintf("%s.conflict-%s-%s", stem, host, stamp)
+	if len(ext) > 32 {
+		stem = baseName
+		ext = ""
+	}
+	maxStem := 240 - len(suffix) - len(ext)
+	if maxStem < 16 {
+		maxStem = 16
+	}
+	trimmedStem := truncateTrashName(stem, false, maxStem)
+	base := trimmedStem + suffix
 	candidate := filepath.Join(parent, base+ext)
-	for idx := 1; ; idx++ {
-		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
+	for idx := 1; idx <= maxConflictAttempts; idx++ {
+		_, lerr := os.Lstat(candidate)
+		if errors.Is(lerr, os.ErrNotExist) {
 			return candidate
+		}
+		if lerr != nil {
+			break
 		}
 		candidate = filepath.Join(parent, fmt.Sprintf("%s-%d%s", base, idx, ext))
 	}
+	return filepath.Join(parent, truncateTrashName(stem, false, 140)+"-conflict-"+uuid.New().String()+ext)
 }
 
 // SyncLock holds an exclusive flock on sync.lock.
@@ -721,23 +750,58 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 		if !info.IsDir() {
 			return false, fmt.Errorf("%w: local sync root %q is not a directory", models.ErrICloudSync, localDir)
 		}
-		// Upgrading an existing populated DB without sync_local_dir: require at least one
-		// baseline-tracked path to actually exist inside localDir (an empty dir or unrelated dir
-		// containing only .icloudignore must be rejected).
+		// Upgrading an existing populated DB without sync_local_dir: never accept a bare shared
+		// folder name (like "Documents") as proof of identity. Require a tracked file matching
+		// recorded size/checksum (or all tracked non-generic folders if baseline has zero files).
 		if !hasDir || recordedDir == "" {
-			matched := false
-			for rel := range baseline {
-				if !isSafeRelPath(rel) {
-					continue
+			hasTrackedFiles := false
+			for _, rec := range baseline {
+				if rec.ItemType == models.ItemTypeFile {
+					hasTrackedFiles = true
+					break
 				}
-				if _, lerr := os.Lstat(filepath.Join(localDir, filepath.FromSlash(rel))); lerr == nil {
+			}
+			matched := false
+			if hasTrackedFiles {
+				for rel, rec := range baseline {
+					if rec.ItemType != models.ItemTypeFile || !isSafeRelPath(rel) {
+						continue
+					}
+					p := filepath.Join(localDir, filepath.FromSlash(rel))
+					fi, lerr := os.Lstat(p)
+					if lerr != nil || !fi.Mode().IsRegular() {
+						continue
+					}
+					if rec.LocalSize != nil && fi.Size() != *rec.LocalSize {
+						continue
+					}
+					if rec.LocalSHA256 != nil && *rec.LocalSHA256 != "" {
+						sha, shaErr := ComputeSHA256(p)
+						if shaErr != nil || sha != *rec.LocalSHA256 {
+							continue
+						}
+					}
 					matched = true
 					break
+				}
+			} else {
+				genericTop := map[string]bool{"documents": true, "desktop": true, "downloads": true, "pictures": true, "movies": true}
+				for rel := range baseline {
+					if !isSafeRelPath(rel) {
+						continue
+					}
+					if genericTop[strings.ToLower(rel)] {
+						continue
+					}
+					if fi, lerr := os.Lstat(filepath.Join(localDir, filepath.FromSlash(rel))); lerr == nil && fi.IsDir() {
+						matched = true
+						break
+					}
 				}
 			}
 			if !matched {
 				return false, fmt.Errorf(
-					"%w: state database %s tracks existing files without a bound local_dir, and none of the tracked paths exist in %q; refusing to bind to an unrelated or empty directory",
+					"%w: state database %s tracks existing files without a bound local_dir, and no verified tracked file exists in %q; refusing to bind to an unrelated or empty directory",
 					models.ErrICloudSync, e.State.DBPath, localDir,
 				)
 			}
@@ -779,9 +843,10 @@ func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.Sync
 			knownDrivewsIDs[*rec.RemoteDrivewsID] = struct{}{}
 		}
 	}
-	hasBaselineIDs := len(knownRemoteIDs) > 0 || len(knownDrivewsIDs) > 0
+	// Require an exact RemoteID or DrivewsID match — never fall back to shared path/file names
+	// when upgrading an unbound legacy database, because different Apple accounts share common names.
 	matched := false
-	for rel, rem := range remoteItems {
+	for _, rem := range remoteItems {
 		if rem.RemoteID != "" {
 			if _, ok := knownRemoteIDs[rem.RemoteID]; ok {
 				matched = true
@@ -790,14 +855,6 @@ func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.Sync
 		}
 		if rem.DrivewsID != "" {
 			if _, ok := knownDrivewsIDs[rem.DrivewsID]; ok {
-				matched = true
-				break
-			}
-		}
-		// Never match by shared folder name (e.g., "Documents") when the baseline has remote IDs,
-		// because every Apple account has a "Documents" folder with different account-specific IDs.
-		if !hasBaselineIDs {
-			if _, ok := baseline[rel]; ok {
 				matched = true
 				break
 			}
@@ -1681,9 +1738,11 @@ func (e *Engine) runTransferIO(
 				}
 			}
 			if expectedSHA == "" {
-				if preSHA, shaErr := ComputeSHA256(localPath); shaErr == nil {
-					expectedSHA = preSHA
+				preSHA, shaErr := ComputeSHA256(localPath)
+				if shaErr != nil && !errors.Is(shaErr, os.ErrNotExist) {
+					return transferOutcome{}, fmt.Errorf("cannot verify local file checksum before download for %q: %w", relPath, shaErr)
 				}
+				expectedSHA = preSHA
 			}
 		}
 		tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
@@ -1823,15 +1882,23 @@ func (e *Engine) runTransferIO(
 		if action.RemoteItem == nil {
 			return transferOutcome{}, fmt.Errorf("missing remote item for record_only %s", relPath)
 		}
-		var st os.FileInfo
-		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
-			st = fi
+		st, err := os.Lstat(localPath)
+		if err != nil {
+			return transferOutcome{}, fmt.Errorf("cannot record_only missing local item %q: %w", relPath, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return transferOutcome{}, fmt.Errorf("refusing to record_only symlink %q", relPath)
+		}
+		if (action.ItemType == models.ItemTypeFolder) != st.IsDir() {
+			return transferOutcome{}, fmt.Errorf("cannot record_only type-mismatched local item %q", relPath)
 		}
 		var shaPtr *string
-		if action.ItemType == models.ItemTypeFile && st != nil && st.Mode().IsRegular() {
-			if sha, err := ComputeSHA256(localPath); err == nil {
-				shaPtr = &sha
+		if action.ItemType == models.ItemTypeFile {
+			sha, shaErr := ComputeSHA256(localPath)
+			if shaErr != nil {
+				return transferOutcome{}, fmt.Errorf("cannot compute checksum for record_only %q: %w", relPath, shaErr)
 			}
+			shaPtr = &sha
 		}
 		rec := buildRecord(relPath, action.ItemType, *action.RemoteItem, st, shaPtr)
 		return transferOutcome{record: &rec}, nil

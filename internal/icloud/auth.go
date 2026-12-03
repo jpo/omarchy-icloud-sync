@@ -279,7 +279,13 @@ func (c *Client) AuthenticateWithPassword(ctx context.Context, password string) 
 	if c.requiresMFA {
 		return nil
 	}
-	return c.authenticateWithToken(ctx, true)
+	if err := c.authenticateWithToken(ctx, true); err != nil {
+		return err
+	}
+	if !c.requiresMFA {
+		return c.session.CommitLogin()
+	}
+	return nil
 }
 
 func (c *Client) validateToken(ctx context.Context) error {
@@ -649,7 +655,10 @@ func (c *Client) TrustSession(ctx context.Context) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
-	return c.authenticateWithToken(ctx, false)
+	if err := c.authenticateWithToken(ctx, false); err != nil {
+		return err
+	}
+	return c.session.CommitLogin()
 }
 
 // ListTrustedDevices returns 2SA trusted devices (legacy two-step authentication).

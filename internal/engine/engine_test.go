@@ -1343,3 +1343,203 @@ func TestMoveToLocalTrashHandles250ByteFilenameWithoutHanging(t *testing.T) {
 		t.Fatalf("expected .trashinfo to exist at %s: %v", infoPath, err)
 	}
 }
+
+func TestFileToFolderConflictBothSidesDoesNotDeleteCloudChild(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("item", []byte("original-file"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both sides replace tracked file "item" with a folder containing an identical "item/child.txt".
+	_ = os.Remove(filepath.Join(localDir, "item"))
+	_ = os.MkdirAll(filepath.Join(localDir, "item"), 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "item", "child.txt"), []byte("shared-child"), 0o644)
+
+	delete(rem.files, "item")
+	rem.addFolder("item", 1, 12)
+	rem.addFile("item/child.txt", []byte("shared-child"))
+
+	// Sync 1: keep-both moves local "item/" aside and must materialize remote "item/child.txt" locally.
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Sync 2: MUST NOT treat "item/child.txt" as locally deleted and delete it from remote!
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.DeletedRemote) != 0 {
+		t.Fatalf("cloud child was deleted on next sync after file-to-folder conflict: %+v", res2)
+	}
+	if _, ok := rem.files["item/child.txt"]; !ok {
+		t.Fatal("remote item/child.txt was deleted!")
+	}
+	gotLocal, err := os.ReadFile(filepath.Join(localDir, "item", "child.txt"))
+	if err != nil || string(gotLocal) != "shared-child" {
+		t.Fatalf("local item/child.txt missing after sync: err=%v data=%q", err, gotLocal)
+	}
+}
+
+func TestLegacyBindingRefusesSharedFolderAndIDlessRemoteName(t *testing.T) {
+	// 1. Legacy local binding must NOT accept an unrelated dir containing only a shared "Documents" folder.
+	tmp := t.TempDir()
+	wrongDir := filepath.Join(tmp, "wrong")
+	_ = os.MkdirAll(filepath.Join(wrongDir, "Documents"), 0o755)
+	db1 := filepath.Join(tmp, "state1.db")
+	st1, err := state.Open(db1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st1.Close()
+	docID := "doc-1"
+	fileID := "file-1"
+	_ = st1.Upsert(state.SyncRecord{RelPath: "Documents", ItemType: models.ItemTypeFolder, RemoteID: &docID})
+	_ = st1.Upsert(state.SyncRecord{RelPath: "Documents/real.txt", ItemType: models.ItemTypeFile, RemoteID: &fileID})
+
+	rem1 := newFakeRemote()
+	rem1.addFolder("Documents", 1, 10)
+	rem1.addFile("Documents/real.txt", []byte("cloud-only"))
+
+	cfg1 := config.DefaultConfig()
+	cfg1.LocalDir = wrongDir
+	cfg1.DeletePolicy = config.DeleteHard
+	eng1 := engine.New(cfg1, st1, rem1)
+	if _, err := eng1.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected error refusing to bind legacy local root containing only shared Documents folder")
+	}
+	if _, ok := rem1.files["Documents/real.txt"]; !ok {
+		t.Fatal("cloud file was deleted after wrong Documents dir binding!")
+	}
+
+	// 2. Legacy remote binding with NO remote IDs must NOT bind to a different account via shared filename.
+	localDir2 := filepath.Join(tmp, "local2")
+	_ = os.MkdirAll(localDir2, 0o755)
+	_ = os.WriteFile(filepath.Join(localDir2, "notes.txt"), []byte("my-local-notes"), 0o644)
+	_ = os.WriteFile(filepath.Join(localDir2, "private.txt"), []byte("do-not-delete"), 0o644)
+	db2 := filepath.Join(tmp, "state2.db")
+	st2, err := state.Open(db2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	_ = st2.SetMeta("sync_local_dir", localDir2)
+	_ = st2.Upsert(state.SyncRecord{RelPath: "notes.txt", ItemType: models.ItemTypeFile})
+	_ = st2.Upsert(state.SyncRecord{RelPath: "private.txt", ItemType: models.ItemTypeFile})
+
+	otherRem := newFakeRemote()
+	otherRem.addFile("notes.txt", []byte("other-account-notes"))
+	cfg2 := config.DefaultConfig()
+	cfg2.AppleID = "other@icloud.com"
+	cfg2.LocalDir = localDir2
+	cfg2.DeletePolicy = config.DeleteHard
+	eng2 := engine.New(cfg2, st2, otherRem)
+	if _, err := eng2.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected error refusing to bind ID-less legacy DB to different account by shared filename")
+	}
+	if _, err := os.Stat(filepath.Join(localDir2, "private.txt")); err != nil {
+		t.Fatalf("local private.txt was deleted after ID-less filename match: %v", err)
+	}
+}
+
+func TestDownloadFailsClosedWhenUnreadableLocalFileHasNoBaselineChecksum(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses chmod 0000")
+	}
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("secret.txt", []byte("AAAAA"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear baseline SHA-256 (simulating legacy/hashless record) and make local file unreadable.
+	all, _ := st.GetAll()
+	rec := all["secret.txt"]
+	rec.LocalSHA256 = nil
+	if err := st.Upsert(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(localDir, "secret.txt")
+	origStat, _ := os.Stat(target)
+	origTime := origStat.ModTime()
+	_ = os.WriteFile(target, []byte("BBBBB"), 0o644)
+	_ = os.Chtimes(target, origTime, origTime)
+	if err := os.Chmod(target, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(target, 0o644) }()
+
+	// Remote changes so planner plans ActionDownload.
+	rem.addFile("secret.txt", []byte("REMOTE-OVERWRITE"))
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Downloaded) != 0 || len(res.Errors) == 0 {
+		t.Fatalf("expected download to fail closed on unreadable local file without baseline checksum; res=%+v", res)
+	}
+	_ = os.Chmod(target, 0o644)
+	got, _ := os.ReadFile(target)
+	if string(got) != "BBBBB" {
+		t.Fatalf("unreadable local edit was overwritten! got=%q want=BBBBB", got)
+	}
+}
+
+func TestMakeConflictPathHandles250ByteFilenameWithoutHanging(t *testing.T) {
+	tmp := t.TempDir()
+	longFile := filepath.Join(tmp, strings.Repeat("f", 246)+".txt")
+	if err := os.WriteFile(longFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cFile := engine.MakeConflictPath(longFile)
+	if len(filepath.Base(cFile)) > 255 {
+		t.Fatalf("conflict filename exceeds NAME_MAX: len=%d", len(filepath.Base(cFile)))
+	}
+	if err := os.Rename(longFile, cFile); err != nil {
+		t.Fatalf("rename to conflict path failed: %v", err)
+	}
+
+	longDir := filepath.Join(tmp, strings.Repeat("d", 250))
+	if err := os.MkdirAll(longDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cDir := engine.MakeConflictPath(longDir)
+	if len(filepath.Base(cDir)) > 255 {
+		t.Fatalf("conflict dirname exceeds NAME_MAX: len=%d", len(filepath.Base(cDir)))
+	}
+	if err := os.Rename(longDir, cDir); err != nil {
+		t.Fatalf("rename dir to conflict path failed: %v", err)
+	}
+}

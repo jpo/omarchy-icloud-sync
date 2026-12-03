@@ -111,3 +111,39 @@ func TestInitDoesNotRecreateMissingTrackedLocalDir(t *testing.T) {
 		t.Fatalf("init recreated missing tracked local_dir: %v", statErr)
 	}
 }
+
+func TestInitFailsClosedWhenStateDBUnreadable(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	dbPath := config.GetStateDBPath()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Write corrupt non-SQLite bytes to state.db so state.Open fails.
+	if err := os.WriteFile(dbPath, []byte("not-a-sqlite-database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	missingRoot := filepath.Join(tmp, "moved-aside-iCloud")
+	var out bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{
+		"init",
+		"--apple-id", "bob@icloud.com",
+		"--password-ref", "",
+		"--local-dir", missingRoot,
+		"--conflict-policy", "keep-both",
+		"--delete-policy", "trash",
+		"--poll-interval", "300",
+		"--include-folder", "",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, statErr := os.Stat(missingRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("init recreated missing local_dir despite unreadable state.db: %v", statErr)
+	}
+}
