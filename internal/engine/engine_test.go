@@ -3,6 +3,7 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -536,9 +537,9 @@ type editDuringUploadRemote struct {
 
 func (r *editDuringUploadRemote) UploadFile(ctx context.Context, relPath, localPath string, existing *models.RemoteItem) (models.RemoteItem, error) {
 	item, err := r.fakeRemote.UploadFile(ctx, relPath, localPath, existing)
-	if err == nil && localPath == r.editPath {
-		// Simulate user editing the file while the upload was completing!
-		_ = os.WriteFile(localPath, r.newData, 0o644)
+	if err == nil && filepath.Base(r.editPath) == filepath.Base(relPath) {
+		// Simulate user editing the real local file while the upload was completing!
+		_ = os.WriteFile(r.editPath, r.newData, 0o644)
 	}
 	return item, err
 }
@@ -2596,5 +2597,380 @@ func TestRootIdentityAbortRecordedAsErrorInSyncHistory(t *testing.T) {
 	}
 	if !strings.Contains(lastRun.Message, "identity changed") {
 		t.Fatalf("expected aborted sync run message to explain root identity abort, got %q", lastRun.Message)
+	}
+}
+
+func TestLargeFolderKeepBothFileReplacingFolderPreservesAll500Children(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	const childCount = engine.ExpandSubtreeThreshold
+	rem.addFolder("big", childCount, int64(childCount*4))
+	for i := range childCount {
+		rem.addFile(fmt.Sprintf("big/f-%03d.txt", i), []byte("data"))
+	}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	cfg.DeletePolicy = config.DeleteHard
+	cfg.TransferWorkers = 4
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the 500-file local folder with a regular file and run a full sync.
+	if err := os.RemoveAll(filepath.Join(localDir, "big")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "big"), []byte("replacement-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{FullScan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Errors) != 0 {
+		t.Fatalf("expected zero errors, got %d (%+v)", len(res.Errors), res.Errors[:min(5, len(res.Errors))])
+	}
+	if len(res.DeletedRemote) != 0 {
+		t.Fatalf("large-folder keep-both deleted %d remote children!", len(res.DeletedRemote))
+	}
+	if len(rem.files) != childCount {
+		t.Fatalf("expected all %d remote files to remain, got %d", childCount, len(rem.files))
+	}
+	if len(res.Conflicts) != 1 || res.Conflicts[0].OriginalPath != "big" {
+		t.Fatalf("expected conflict copy for big, got %+v", res.Conflicts)
+	}
+	if got, err := os.ReadFile(filepath.Join(localDir, "big", "f-499.txt")); err != nil || string(got) != "data" {
+		t.Fatalf("expected restored local child f-499.txt, err=%v data=%q", err, got)
+	}
+}
+
+func TestKeepBothFailedChildDownloadRestoresOnRetryInsteadOfDeletingRemote(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFolder("doc", 1, 11)
+	baseRem.addFile("doc/child.txt", []byte("cloud-child"))
+	rem := &failingSubtreeRemote{fakeRemote: baseRem}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace local doc folder with a regular file; fail download of doc/child.txt on Run 1.
+	if err := os.RemoveAll(filepath.Join(localDir, "doc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "doc"), []byte("local-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rem.failPath = "doc/child.txt"
+	res1, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res1.Errors) == 0 {
+		t.Fatal("expected download error for doc/child.txt on Run 1")
+	}
+	pending, err := st.GetPendingRestores()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pending["doc/child.txt"]; !ok {
+		t.Fatalf("expected doc/child.txt to remain in pending_restore after failed download, got %+v", pending)
+	}
+
+	// Run 2: download succeeds; doc/child.txt must be restored, NOT deleted from cloud!
+	rem.failPath = ""
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.DeletedRemote) != 0 {
+		t.Fatalf("failed child download caused remote deletion on retry: %v", res2.DeletedRemote)
+	}
+	if string(baseRem.files["doc/child.txt"]) != "cloud-child" {
+		t.Fatalf("remote doc/child.txt missing or altered: %q", baseRem.files["doc/child.txt"])
+	}
+	got, err := os.ReadFile(filepath.Join(localDir, "doc", "child.txt"))
+	if err != nil || string(got) != "cloud-child" {
+		t.Fatalf("expected doc/child.txt restored locally on retry, err=%v data=%q", err, got)
+	}
+	pending2, err := st.GetPendingRestores()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending2) != 0 {
+		t.Fatalf("expected pending_restore to be cleared after successful restore, got %+v", pending2)
+	}
+}
+
+type swapRootOnUploadRemote struct {
+	*fakeRemote
+	localDir    string
+	backupDir   string
+	targetRel   string
+	replacement []byte
+	swapped     bool
+}
+
+func (r *swapRootOnUploadRemote) UploadFile(ctx context.Context, relPath, localPath string, existing *models.RemoteItem) (models.RemoteItem, error) {
+	if relPath == r.targetRel && !r.swapped {
+		r.swapped = true
+		_ = os.Rename(r.localDir, r.backupDir)
+		_ = os.MkdirAll(r.localDir, 0o755)
+		_ = os.WriteFile(filepath.Join(r.localDir, filepath.FromSlash(relPath)), r.replacement, 0o644)
+	}
+	return r.fakeRemote.UploadFile(ctx, relPath, localPath, existing)
+}
+
+func TestRootSwapDuringUploadNeverUploadsUnrelatedReplacementFile(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	backupDir := filepath.Join(tmp, "iCloud-orig")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("doc.txt", []byte("v1"))
+	rem := &swapRootOnUploadRemote{
+		fakeRemote:  baseRem,
+		localDir:    localDir,
+		backupDir:   backupDir,
+		targetRel:   "doc.txt",
+		replacement: []byte("UNRELATED-SECRET-FROM-REPLACEMENT-ROOT"),
+	}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit doc.txt locally; during UploadFile, swap localDir with a replacement root containing unrelated content.
+	if err := os.WriteFile(filepath.Join(localDir, "doc.txt"), []byte("intended-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err == nil {
+		t.Fatal("expected root identity abort error after swap during upload")
+	}
+	// Because UploadFile received the verified snapshot (not localDir/doc.txt), the unrelated replacement
+	// file's bytes MUST NEVER have been uploaded to remote!
+	if string(baseRem.files["doc.txt"]) == string(rem.replacement) {
+		t.Fatal("unrelated file from replacement root was uploaded to iCloud!")
+	}
+	if string(baseRem.files["doc.txt"]) != "intended-v2" {
+		t.Fatalf("expected remote bytes to be intended-v2 snapshot (never replacement), got %q", baseRem.files["doc.txt"])
+	}
+}
+
+type timeoutOneFileRemote struct {
+	*fakeRemote
+	timeoutRel string
+}
+
+func (r *timeoutOneFileRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if remote.RelPath == r.timeoutRel {
+		return fmt.Errorf("request timed out: %w", context.DeadlineExceeded)
+	}
+	return r.fakeRemote.DownloadFile(ctx, remote, destPath)
+}
+
+func TestParallelTransferRequestTimeoutRecordedAsErrorAndInvalidatesFolderCache(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFolder("work", 2, 10)
+	baseRem.addFile("work/a.txt", []byte("aaaaa"))
+	baseRem.addFile("work/b.txt", []byte("bbbbb"))
+	rem := &timeoutOneFileRemote{fakeRemote: baseRem, timeoutRel: "work/b.txt"}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.TransferWorkers = 2
+	eng := engine.New(cfg, st, rem)
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatalf("unexpected fatal error: %v", err)
+	}
+	if len(res.Downloaded) != 1 || res.Downloaded[0] != "work/a.txt" {
+		t.Fatalf("expected work/a.txt to download, got %v", res.Downloaded)
+	}
+	if len(res.Errors) != 1 || res.Errors[0].RelPath != "work/b.txt" {
+		t.Fatalf("expected request timeout for work/b.txt to be recorded in Errors, got %+v", res.Errors)
+	}
+	lastRun, err := st.GetLastRun()
+	if err != nil || lastRun == nil {
+		t.Fatalf("GetLastRun failed: run=%v err=%v", lastRun, err)
+	}
+	if lastRun.Status != "error" || lastRun.Errors == 0 {
+		t.Fatalf("expected SQLite run history status=error with errors>=1, got %+v", lastRun)
+	}
+	fc, err := st.GetFolderCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, cached := fc["work"]; cached {
+		t.Fatal("incomplete folder 'work' remained cached in folder_cache after timed-out transfer!")
+	}
+}
+
+func TestSkippedSymlinkDoesNotReuploadDeletedCloudFileWhenRestored(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("keep.txt", []byte("original"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace local file with a symlink AND delete the cloud file.
+	extFile := filepath.Join(tmp, "external-keep.txt")
+	if err := os.Rename(filepath.Join(localDir, "keep.txt"), extFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extFile, filepath.Join(localDir, "keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	delete(rem.files, "keep.txt")
+
+	// Run 1: symlink shadows baseline -> baseline MUST be retained (not forgotten).
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := st.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all["keep.txt"]; !ok {
+		t.Fatal("baseline record for keep.txt was forgotten while shadowed by a symlink")
+	}
+
+	// Restore the unchanged original file locally -> next sync should reconcile remote deletion, NOT re-upload!
+	_ = os.Remove(filepath.Join(localDir, "keep.txt"))
+	if err := os.Rename(extFile, filepath.Join(localDir, "keep.txt")); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Uploaded) != 0 {
+		t.Fatalf("deleted cloud file was re-uploaded after restoring symlinked file: %v", res2.Uploaded)
+	}
+	if _, uploaded := rem.files["keep.txt"]; uploaded {
+		t.Fatal("keep.txt reappeared on remote after cloud deletion!")
+	}
+	if len(res2.DeletedLocal) != 1 || res2.DeletedLocal[0] != "keep.txt" {
+		t.Fatalf("expected cloud deletion to reconcile locally, got %+v", res2)
+	}
+}
+
+type failingListSubtreeRemote struct {
+	*fakeRemote
+	failUnit string
+}
+
+func (r *failingListSubtreeRemote) ListSubtree(ctx context.Context, rootRel string, pf *ignore.PathFilter, opts engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	if rootRel == r.failUnit {
+		return nil, errors.New("simulated subtree list failure")
+	}
+	return r.fakeRemote.ListSubtree(ctx, rootRel, pf, opts)
+}
+
+func TestSubtreeListingFailureReturnsAccumulatedResultAndRecordsHistory(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("root.txt", []byte("root-ok"))
+	baseRem.addFolder("sub", 1, 5)
+	baseRem.addFile("sub/child.txt", []byte("child"))
+	rem := &failingListSubtreeRemote{fakeRemote: baseRem, failUnit: "sub"}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err == nil {
+		t.Fatal("expected subtree listing error")
+	}
+	if res == nil {
+		t.Fatal("expected accumulated SyncResult to be returned alongside listing error, got nil")
+	}
+	if len(res.Downloaded) != 1 || res.Downloaded[0] != "root.txt" {
+		t.Fatalf("expected accumulated root.txt download in returned result, got %+v", res)
+	}
+	lastRun, err := st.GetLastRun()
+	if err != nil || lastRun == nil {
+		t.Fatalf("GetLastRun failed: run=%v err=%v", lastRun, err)
+	}
+	if lastRun.Status != "error" || lastRun.Downloaded != 1 || lastRun.Errors == 0 {
+		t.Fatalf("expected SQLite history to record error with downloaded=1, got %+v", lastRun)
+	}
+	if !strings.Contains(lastRun.Message, "simulated subtree list failure") {
+		t.Fatalf("expected SQLite history message to include listing error, got %q", lastRun.Message)
 	}
 }

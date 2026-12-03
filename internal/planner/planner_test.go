@@ -288,3 +288,15 @@ func TestPlanSyncSkippedSymlinkSuppressesRemoteModifiedDownloadAndNewChild(t *te
 		t.Fatalf("expected zero actions for remote edits/new files under skipped symlinks, got %+v", actions)
 	}
 }
+
+func TestPlanSyncSkippedSymlinkRetainsBaselineWhenRemoteDeleted(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"gone.txt": {RelPath: "gone.txt", ItemType: models.ItemTypeFile, RemoteID: strPtr("f1"), LocalSize: i64Ptr(5)},
+	}
+	actions := planner.PlanSync(base, map[string]models.LocalItem{}, map[string]models.RemoteItem{}, planner.Options{
+		SkippedSymlinks: map[string]struct{}{"gone.txt": {}},
+	})
+	if len(actions) != 0 {
+		t.Fatalf("expected baseline to be retained (no forget_baseline) while path is a skipped symlink, got %+v", actions)
+	}
+}

@@ -24,6 +24,7 @@ type Options struct {
 	DeletePolicy    config.DeletePolicy
 	HashFn          HashFunc
 	SkippedSymlinks map[string]struct{}
+	PendingRestores map[string]struct{}
 }
 
 func isUnderAnyPath(relPath string, prefixes map[string]struct{}) bool {
@@ -294,6 +295,9 @@ func PlanSync(
 
 		// Case 2: Both deleted since baseline
 		if local == nil && remote == nil {
+			if isUnderAnyPath(relPath, opts.SkippedSymlinks) {
+				continue
+			}
 			actions = append(actions, models.SyncAction{
 				Kind:     models.ActionForgetBaseline,
 				RelPath:  relPath,
@@ -308,7 +312,19 @@ func PlanSync(
 			if isUnderAnyPath(relPath, opts.SkippedSymlinks) {
 				continue
 			}
-			if remoteChanged(remote, base) {
+			if _, pendingRestore := opts.PendingRestores[relPath]; pendingRestore {
+				kind := models.ActionDownload
+				if remote.ItemType == models.ItemTypeFolder {
+					kind = models.ActionMkdirLocal
+				}
+				actions = append(actions, models.SyncAction{
+					Kind:       kind,
+					RelPath:    relPath,
+					ItemType:   remote.ItemType,
+					Reason:     "restoring remote descendant of conflicted folder",
+					RemoteItem: remote,
+				})
+			} else if remoteChanged(remote, base) {
 				kind := models.ActionDownload
 				if remote.ItemType == models.ItemTypeFolder {
 					kind = models.ActionMkdirLocal
@@ -363,6 +379,16 @@ func PlanSync(
 		rChanged := remoteChanged(remote, base)
 
 		if !lChanged && !rChanged {
+			if _, pendingRestore := opts.PendingRestores[relPath]; pendingRestore {
+				actions = append(actions, models.SyncAction{
+					Kind:       models.ActionRecordOnly,
+					RelPath:    relPath,
+					ItemType:   remote.ItemType,
+					Reason:     "clearing pending restore for matching local item",
+					LocalItem:  local,
+					RemoteItem: remote,
+				})
+			}
 			continue
 		}
 

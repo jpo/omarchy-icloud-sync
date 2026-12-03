@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS folder_cache (
     asset_quota INTEGER,
     cached_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_restore (
+    rel_path TEXT PRIMARY KEY
+);
 `
 
 // Store is the SQLite-backed baseline store for 3-way sync state.
@@ -554,6 +558,60 @@ func (s *Store) PruneFolderCache(validFolderPaths map[string]struct{}) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// AddPendingRestores durably records tracked paths whose remote copies must be restored locally
+// (e.g. descendants of a keep-both conflicted folder) so a failed download on retry is never
+// misinterpreted as a local user deletion.
+func (s *Store) AddPendingRestores(relPaths []string) error {
+	if len(relPaths) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare("INSERT OR IGNORE INTO pending_restore (rel_path) VALUES (?)")
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, p := range relPaths {
+		if p == "" {
+			continue
+		}
+		if _, err := stmt.Exec(p); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetPendingRestores returns all paths awaiting restoration from remote.
+func (s *Store) GetPendingRestores() (map[string]struct{}, error) {
+	rows, err := s.db.Query("SELECT rel_path FROM pending_restore")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out[p] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// ClearPendingRestore removes a path from pending_restore once its restore or reconciliation completes.
+func (s *Store) ClearPendingRestore(relPath string) error {
+	_, err := s.db.Exec("DELETE FROM pending_restore WHERE rel_path = ?", relPath)
+	return err
 }
 
 func nullStrPtr(v sql.NullString) *string {

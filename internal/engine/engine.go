@@ -973,6 +973,10 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	if err != nil {
 		return nil, err
 	}
+	pendingRestores, err := e.State.GetPendingRestores()
+	if err != nil {
+		return nil, err
+	}
 
 	// Only auto-create localDir on a fresh baseline; if baseline already has tracked items,
 	// a missing localDir must fail loudly instead of recreating an empty root and deleting remote files.
@@ -1011,6 +1015,17 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		if err != nil {
 			return nil, err
 		}
+		// Never skip a cached folder if any descendant still has a pending restore.
+		for p := range pendingRestores {
+			for cur := p; ; {
+				idx := strings.LastIndexByte(cur, '/')
+				if idx <= 0 {
+					break
+				}
+				cur = cur[:idx]
+				delete(folderCache, cur)
+			}
+		}
 	} else {
 		folderCache = map[string]state.FolderFingerprint{}
 	}
@@ -1036,7 +1051,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	}
 
 	if streaming, ok := e.Remote.(StreamingDriveBackend); ok {
-		return e.runStreamingSync(ctx, streaming, startedAt, localDir, expectedDirID, pathFilter, filterSig, filterChanged, needRemoteAccountBind, baseline, localItems, skippedSymlinks, folderCache, effectiveFullScan, opts)
+		return e.runStreamingSync(ctx, streaming, startedAt, localDir, expectedDirID, pathFilter, filterSig, filterChanged, needRemoteAccountBind, baseline, localItems, skippedSymlinks, pendingRestores, folderCache, effectiveFullScan, opts)
 	}
 
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
@@ -1053,6 +1068,9 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	}
 	remoteItems, err := e.Remote.ListTree(ctx, pathFilter, listOpts)
 	if err != nil {
+		if !opts.DryRun {
+			e.recordRunSummary(startedAt, nil, err)
+		}
 		return nil, err
 	}
 	if needRemoteAccountBind {
@@ -1069,6 +1087,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		DeletePolicy:    e.Config.DeletePolicy,
 		HashFn:          func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) },
 		SkippedSymlinks: skippedSymlinks,
+		PendingRestores: pendingRestores,
 	})
 	if opts.Progress != nil && opts.Progress.OnPlanReady != nil {
 		opts.Progress.OnPlanReady(len(localItems), len(remoteItems), actions)
@@ -1117,6 +1136,7 @@ func (e *Engine) runStreamingSync(
 	baseline map[string]state.SyncRecord,
 	localItems map[string]models.LocalItem,
 	skippedSymlinks map[string]struct{},
+	pendingRestores map[string]struct{},
 	folderCache map[string]state.FolderFingerprint,
 	effectiveFullScan bool,
 	opts SyncOptions,
@@ -1127,6 +1147,9 @@ func (e *Engine) runStreamingSync(
 
 	rootRemote, err := streaming.ListRootEntries(ctx, pathFilter)
 	if err != nil {
+		if !opts.DryRun {
+			e.recordRunSummary(startedAt, nil, err)
+		}
 		return nil, err
 	}
 	if needRemoteAccountBind {
@@ -1195,6 +1218,7 @@ func (e *Engine) runStreamingSync(
 			DeletePolicy:    e.Config.DeletePolicy,
 			HashFn:          hashFn,
 			SkippedSymlinks: skippedSymlinks,
+			PendingRestores: pendingRestores,
 		})
 		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
 		if !opts.DryRun && len(rootActions) > 0 {
@@ -1227,11 +1251,14 @@ func (e *Engine) runStreamingSync(
 		cachedFP, hasCached := folderCache[folderName]
 		isUnchangedCached := rem != nil && hasCached && FolderFingerprintMatches(*rem, cachedFP)
 
-		_, existsLocally := localItems[folderName]
-		_, inBaseline := baseline[folderName]
-		// Never expand a huge folder that was deleted locally (inBaseline && !existsLocally),
-		// because planning the parent alone before listing children would prematurely delete the parent.
-		if rem != nil && estFiles >= ExpandSubtreeThreshold && !isUnchangedCached && (existsLocally || !inBaseline) {
+		locItem, existsLocally := localItems[folderName]
+		baseItem, inBaseline := baseline[folderName]
+		// Never expand a huge folder that was deleted locally (inBaseline && !existsLocally)
+		// or has a type conflict (e.g., local file replacing tracked folder, or baseline was a file),
+		// because planning the parent and its children separately loses the parent's keep-both decision.
+		canExpand := (!inBaseline && !existsLocally) ||
+			(existsLocally && locItem.ItemType == models.ItemTypeFolder && (!inBaseline || baseItem.ItemType == models.ItemTypeFolder))
+		if rem != nil && estFiles >= ExpandSubtreeThreshold && !isUnchangedCached && canExpand {
 			expandedParents[folderName] = *rem
 
 			parentBase := map[string]state.SyncRecord{}
@@ -1246,6 +1273,7 @@ func (e *Engine) runStreamingSync(
 				ConflictPolicy:  e.Config.ConflictPolicy,
 				DeletePolicy:    e.Config.DeletePolicy,
 				SkippedSymlinks: skippedSymlinks,
+				PendingRestores: pendingRestores,
 			})
 			result.ActionsPlanned = append(result.ActionsPlanned, parentActions...)
 			if !opts.DryRun && len(parentActions) > 0 {
@@ -1257,7 +1285,10 @@ func (e *Engine) runStreamingSync(
 
 			directChildren, err := streaming.ListDirectChildren(ctx, folderName, pathFilter)
 			if err != nil {
-				return nil, err
+				if !opts.DryRun {
+					e.recordRunSummary(startedAt, result, err)
+				}
+				return result, err
 			}
 
 			prefix := folderName + "/"
@@ -1309,6 +1340,7 @@ func (e *Engine) runStreamingSync(
 					DeletePolicy:    e.Config.DeletePolicy,
 					HashFn:          hashFn,
 					SkippedSymlinks: skippedSymlinks,
+					PendingRestores: pendingRestores,
 				})
 				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
 				if !opts.DryRun && len(dfActions) > 0 {
@@ -1413,7 +1445,10 @@ func (e *Engine) runStreamingSync(
 			}
 			subRemote, err = streaming.ListSubtree(ctx, unit.relPath, pathFilter, subOpts)
 			if err != nil {
-				return nil, err
+				if !opts.DryRun {
+					e.recordRunSummary(startedAt, result, err)
+				}
+				return result, err
 			}
 		} else {
 			subRemote = map[string]models.RemoteItem{}
@@ -1430,6 +1465,7 @@ func (e *Engine) runStreamingSync(
 			DeletePolicy:    e.Config.DeletePolicy,
 			HashFn:          hashFn,
 			SkippedSymlinks: skippedSymlinks,
+			PendingRestores: pendingRestores,
 		})
 		result.ActionsPlanned = append(result.ActionsPlanned, subActions...)
 
@@ -1535,7 +1571,7 @@ func (e *Engine) executePlan(
 		}
 		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, result)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRootIdentityChanged) {
+			if errors.Is(err, errRootIdentityChanged) || (ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
 				return err
 			}
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
@@ -1565,7 +1601,7 @@ func (e *Engine) executePlan(
 			}
 			outcome, err := e.runTransferIO(ctx, action, baseline, localDir, expectedDirID, maxBytes)
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRootIdentityChanged) {
+				if errors.Is(err, errRootIdentityChanged) || (ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
 					return err
 				}
 				slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
@@ -1638,7 +1674,7 @@ func (e *Engine) executePlan(
 					cancelPool()
 					continue
 				}
-				if errors.Is(doneErr, context.Canceled) || errors.Is(doneErr, context.DeadlineExceeded) {
+				if poolCtx.Err() != nil && (errors.Is(doneErr, context.Canceled) || errors.Is(doneErr, context.DeadlineExceeded)) {
 					continue
 				}
 				slog.Error("sync action failed", "action", jr.action.Kind, "path", jr.action.RelPath, "err", doneErr)
@@ -1723,7 +1759,7 @@ func (e *Engine) executePlan(
 		skippedBefore := len(result.Skipped)
 		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, result)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errRootIdentityChanged) {
+			if errors.Is(err, errRootIdentityChanged) || (ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))) {
 				return err
 			}
 			slog.Error("sync action failed", "action", action.Kind, "path", action.RelPath, "err", err)
@@ -1847,6 +1883,95 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 	return conflictRec, nil
 }
 
+var errUploadExceedsMaxSize = errors.New("local upload exceeds max_file_size_mb")
+
+// stageUploadSnapshot opens relPath through a root FD verified against expectedDirID and copies
+// + SHA-256 hashes the exact bytes into an isolated temp snapshot so a concurrent root swap or
+// path replacement can never cause an unrelated file to be uploaded to iCloud Drive.
+func stageUploadSnapshot(localDir, relPath, expectedDirID string, maxBytes *int64) (snapPath string, stBefore os.FileInfo, shaHex string, err error) {
+	root, err := os.OpenRoot(localDir)
+	if err != nil {
+		return "", nil, "", err
+	}
+	defer root.Close()
+
+	if expectedDirID != "" {
+		rootInfo, statErr := root.Stat(".")
+		if statErr != nil {
+			return "", nil, "", fmt.Errorf("%w: cannot stat pinned sync root %q: %v", errRootIdentityChanged, localDir, statErr)
+		}
+		if curID := dirFSIdentity(rootInfo); curID == "" || curID != expectedDirID {
+			return "", nil, "", fmt.Errorf(
+				"%w: local sync root %q filesystem identity changed mid-sync (%s -> %s); aborting upload",
+				errRootIdentityChanged, localDir, expectedDirID, curID,
+			)
+		}
+	}
+
+	relOS := filepath.FromSlash(relPath)
+	stLstat, err := root.Lstat(relOS)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if !stLstat.Mode().IsRegular() {
+		return "", nil, "", fmt.Errorf("refusing to upload non-regular file %q", relPath)
+	}
+	if maxBytes != nil && stLstat.Size() > *maxBytes {
+		return "", stLstat, "", errUploadExceedsMaxSize
+	}
+
+	src, err := root.Open(relOS)
+	if err != nil {
+		return "", nil, "", err
+	}
+	defer src.Close()
+
+	stBefore, err = src.Stat()
+	if err != nil {
+		return "", nil, "", err
+	}
+	if !stBefore.Mode().IsRegular() || !os.SameFile(stLstat, stBefore) {
+		return "", nil, "", fmt.Errorf("upload source %q changed during open", relPath)
+	}
+	if maxBytes != nil && stBefore.Size() > *maxBytes {
+		return "", stBefore, "", errUploadExceedsMaxSize
+	}
+
+	snap, err := os.CreateTemp("", "icloud-sync-upload-*")
+	if err != nil {
+		return "", nil, "", err
+	}
+	snapPath = snap.Name()
+	cleanup := func() {
+		_ = snap.Close()
+		_ = os.Remove(snapPath)
+	}
+
+	h := sha256.New()
+	var reader io.Reader = src
+	if maxBytes != nil {
+		reader = io.LimitReader(src, *maxBytes+1)
+	}
+	written, copyErr := io.Copy(io.MultiWriter(snap, h), reader)
+	if copyErr != nil {
+		cleanup()
+		return "", nil, "", copyErr
+	}
+	if maxBytes != nil && written > *maxBytes {
+		cleanup()
+		return "", stBefore, "", errUploadExceedsMaxSize
+	}
+	if err := snap.Close(); err != nil {
+		_ = os.Remove(snapPath)
+		return "", nil, "", err
+	}
+	if !stBefore.ModTime().IsZero() {
+		mt := stBefore.ModTime()
+		_ = os.Chtimes(snapPath, mt, mt)
+	}
+	return snapPath, stBefore, hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func (e *Engine) runTransferIO(
 	ctx context.Context,
 	action models.SyncAction,
@@ -1950,32 +2075,32 @@ func (e *Engine) runTransferIO(
 		if action.LocalItem == nil {
 			return transferOutcome{}, fmt.Errorf("missing local item for upload %s", relPath)
 		}
-		stBefore, err := os.Lstat(localPath)
+		// Pin the upload source to a verified root FD and snapshot + hash the exact bytes so a
+		// concurrent root swap or edit can never send an unrelated file or falsely mark newer bytes synced.
+		snapPath, stBefore, shaBefore, err := stageUploadSnapshot(localDir, relPath, expectedDirID, maxBytes)
 		if err != nil {
+			if errors.Is(err, errUploadExceedsMaxSize) {
+				size := int64(0)
+				if stBefore != nil {
+					size = stBefore.Size()
+				}
+				return transferOutcome{
+					skipped: &models.ItemNote{
+						RelPath: relPath,
+						Message: fmt.Sprintf("local size %d exceeds max_file_size_mb", size),
+					},
+				}, nil
+			}
 			return transferOutcome{}, err
 		}
-		if !stBefore.Mode().IsRegular() {
-			return transferOutcome{}, fmt.Errorf("refusing to upload non-regular file %q", relPath)
-		}
-		if maxBytes != nil && stBefore.Size() > *maxBytes {
-			return transferOutcome{
-				skipped: &models.ItemNote{
-					RelPath: relPath,
-					Message: fmt.Sprintf("local size %d exceeds max_file_size_mb", stBefore.Size()),
-				},
-			}, nil
-		}
-		// Hash and stat BEFORE upload so a concurrent edit during upload is never falsely recorded as synced.
-		shaBefore, err := ComputeSHA256(localPath)
-		if err != nil {
-			return transferOutcome{}, err
-		}
+		defer os.Remove(snapPath)
+
 		// When replacing an existing untracked remote file (e.g. initial sync or rebuilt baseline
 		// under prefer-local), verify content equality before uploading so identical cloud documents
 		// are not moved to Trash and recreated with a new remote ID.
 		if action.RemoteItem != nil {
 			if _, inBaseline := baseline[relPath]; !inBaseline && stBefore.Size() == action.RemoteItem.Size {
-				tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
+				tmpPath := filepath.Join(os.TempDir(), "icloud-sync-verify-"+uuid.New().String())
 				dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
 				if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
 					_ = os.Remove(tmpPath)
@@ -1992,7 +2117,10 @@ func (e *Engine) runTransferIO(
 				}
 			}
 		}
-		rem, err := e.Remote.UploadFile(ctx, relPath, localPath, action.RemoteItem)
+		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
+			return transferOutcome{}, err
+		}
+		rem, err := e.Remote.UploadFile(ctx, relPath, snapPath, action.RemoteItem)
 		if err != nil {
 			return transferOutcome{}, err
 		}
@@ -2159,6 +2287,7 @@ func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.S
 			})
 			return err
 		}
+		_ = e.State.ClearPendingRestore(outcome.record.RelPath)
 	}
 	if outcome.uploaded != "" {
 		result.Uploaded = append(result.Uploaded, outcome.uploaded)
@@ -2189,7 +2318,11 @@ func (e *Engine) executeAction(
 	}
 	relPath := action.RelPath
 	if action.Kind == models.ActionForgetBaseline {
-		return e.State.Delete(relPath)
+		if err := e.State.Delete(relPath); err != nil {
+			return err
+		}
+		_ = e.State.ClearPendingRestore(relPath)
+		return nil
 	}
 	localPath, err := safeResolveLocalPath(localDir, relPath)
 	if err != nil {
@@ -2217,6 +2350,7 @@ func (e *Engine) executeAction(
 		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)); err != nil {
 			return err
 		}
+		_ = e.State.ClearPendingRestore(relPath)
 		result.MkdirLocal = append(result.MkdirLocal, relPath)
 		return nil
 
@@ -2342,6 +2476,20 @@ func (e *Engine) executeAction(
 		return nil
 
 	default:
+		if action.Kind == models.ActionConflictKeepBoth && action.RemoteItem != nil && action.RemoteItem.ItemType == models.ItemTypeFolder {
+			prefix := relPath + "/"
+			var descendants []string
+			for k := range baseline {
+				if strings.HasPrefix(k, prefix) {
+					descendants = append(descendants, k)
+				}
+			}
+			if len(descendants) > 0 {
+				if err := e.State.AddPendingRestores(descendants); err != nil {
+					return fmt.Errorf("failed to persist pending child restorations for %q: %w", relPath, err)
+				}
+			}
+		}
 		out, err := e.runTransferIO(ctx, action, baseline, localDir, expectedDirID, maxBytes)
 		if err != nil {
 			return err
