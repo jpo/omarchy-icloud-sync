@@ -343,3 +343,29 @@ func TestPlanSyncPendingRestoreRejectsSameSizeSameMtimeDifferentContent(t *testi
 		t.Fatalf("expected record_only for content-verified matching pending restore, got %+v", actionsSame)
 	}
 }
+
+func TestPreservedTimestampEditIsReconciled(t *testing.T) {
+	base := map[string]state.SyncRecord{"note": {ItemType: models.ItemTypeFile, LocalSize: i64Ptr(1), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("old"), RemoteETag: strPtr("v1"), RemoteSize: i64Ptr(1)}}
+	local := map[string]models.LocalItem{"note": {ItemType: models.ItemTypeFile, Size: 1, Mtime: 100}}
+	for _, tc := range []struct {
+		name string
+		etag string
+		full bool
+		want models.ActionKind
+	}{
+		{"remote deletion", "", false, models.ActionUpload},
+		{"concurrent edit", "v2", false, models.ActionConflictKeepBoth},
+		{"full scan", "v1", true, models.ActionUpload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := map[string]models.RemoteItem{}
+			if tc.etag != "" {
+				remote["note"] = models.RemoteItem{ItemType: models.ItemTypeFile, Size: 1, ETag: &tc.etag}
+			}
+			actions := planner.PlanSync(base, local, remote, planner.Options{HashFn: func(*models.LocalItem) (string, error) { return "new", nil }, VerifyContent: tc.full})
+			if len(actions) != 1 || actions[0].Kind != tc.want {
+				t.Fatalf("actions = %+v, want %s", actions, tc.want)
+			}
+		})
+	}
+}

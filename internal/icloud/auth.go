@@ -234,18 +234,38 @@ func (c *Client) AuthenticateCached(ctx context.Context) error {
 		return &models.AuthRequiredError{Msg: "No cached iCloud session found. Run 'icloud-sync login' first."}
 	}
 	if err := c.validateToken(ctx); err == nil {
-		if c.IsTrustedSession() {
+		if !c.isMFARequired() {
 			return nil
 		}
-	}
-	// Fallback to /accountLogin with cached session_token + trust_token
-	if err := c.authenticateWithToken(ctx, true); err != nil {
-		return &models.AuthRequiredError{
-			Msg: "Cached iCloud session expired or requires 2FA. Run 'icloud-sync reauth'.",
-			Err: err,
+	} else {
+		// A rejected validation request may still be recoverable by accountLogin.
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode < 400 || apiErr.StatusCode >= 500 || apiErr.StatusCode == http.StatusTooManyRequests {
+			return cachedSessionError(err)
 		}
 	}
+	// A stale cookie can still be renewed using the cached trust token.
+	if err := c.authenticateWithToken(ctx, true); err != nil {
+		return cachedSessionError(err)
+	}
+	if c.isMFARequired() {
+		return &models.AuthRequiredError{Msg: "iCloud requires two-factor verification. Run 'icloud-sync reauth'."}
+	}
 	return nil
+}
+
+func cachedSessionError(err error) error {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests {
+		return &models.RateLimitError{Msg: "iCloud rate-limited session validation", Err: err}
+	}
+	if apiErr != nil && apiErr.StatusCode >= 500 {
+		return err
+	}
+	if (apiErr != nil && apiErr.StatusCode == http.StatusForbidden) || isAuthAPIError(err) {
+		return &models.AuthRequiredError{Msg: "Cached iCloud session expired or requires 2FA. Run 'icloud-sync reauth'.", Err: err}
+	}
+	return err
 }
 
 // AuthenticateWithPassword logs in using Apple SRP-6a + password.
@@ -257,22 +277,21 @@ func (c *Client) AuthenticateWithPassword(ctx context.Context, password string) 
 	if password == "" {
 		return &models.AuthRequiredError{Msg: "Apple ID password cannot be empty"}
 	}
-	// Try reusing a valid trusted session first
 	if c.session.GetData("session_token") != "" {
-		if err := c.validateToken(ctx); err == nil && c.IsTrustedSession() {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := c.authenticateWithToken(ctx, true); err == nil && c.IsTrustedSession() {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
+		err := c.AuthenticateCached(ctx)
+		if err == nil || !errors.Is(err, models.ErrAuthRequired) {
 			return err
 		}
 	}
+	return c.AuthenticateFresh(ctx, password)
+}
 
+// AuthenticateFresh starts a new password login while keeping the previous
+// session on disk until the new login and any required verification succeed.
+func (c *Client) AuthenticateFresh(ctx context.Context, password string) error {
+	if password == "" {
+		return &models.AuthRequiredError{Msg: "Apple ID password cannot be empty"}
+	}
 	if err := c.srpLogin(ctx, password); err != nil {
 		return err
 	}
@@ -364,6 +383,7 @@ func (c *Client) srpLogin(ctx context.Context, password string) error {
 	// Stage a new session generation in memory without clobbering disk until a real HTTP response arrives,
 	// so a canceled login preserves previous cached tokens while a successful login fences off stale daemons.
 	c.session.PrepareNewGeneration()
+	c.requiresMFA = false
 	hdrs := c.authHeaders(nil)
 	// Step 1: authorize/signin (establishes initial IDMS session cookies)
 	authResp, err := c.session.Do(ctx, http.MethodGet, c.authEndpoint+"/authorize/signin", RequestOptions{
@@ -655,8 +675,11 @@ func (c *Client) TrustSession(ctx context.Context) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
-	if err := c.authenticateWithToken(ctx, false); err != nil {
+	if err := c.authenticateWithToken(ctx, true); err != nil {
 		return err
+	}
+	if c.isMFARequired() {
+		return &models.AuthRequiredError{Msg: "Apple did not grant a trusted session after verification"}
 	}
 	return c.session.CommitLogin()
 }
@@ -746,7 +769,9 @@ func (c *Client) ValidateVerificationCode(ctx context.Context, dev TrustedDevice
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return false, nil
 	}
-	_ = c.TrustSession(ctx)
+	if err := c.TrustSession(ctx); err != nil {
+		return false, err
+	}
 	return !c.Requires2SA(), nil
 }
 

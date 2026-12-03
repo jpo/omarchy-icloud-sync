@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/ignore"
@@ -105,7 +106,7 @@ func MaxDownloadBytesFromContext(ctx context.Context) (int64, bool) {
 
 // openRegularNoFollow opens a regular file without following a final symlink.
 func openRegularNoFollow(filePath string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -303,12 +304,9 @@ func scanLocalTreeWithSymlinks(localDir string, pathFilter *ignore.PathFilter) (
 			return err
 		}
 		rel := filepath.ToSlash(relOS)
-		if d.Type()&os.ModeSymlink != 0 {
+		if !d.IsDir() && !d.Type().IsRegular() {
 			if pathFilter.ShouldSync(rel, false) || pathFilter.ShouldSync(rel, true) {
 				skippedSymlinks[rel] = struct{}{}
-			}
-			if d.IsDir() {
-				return filepath.SkipDir
 			}
 			return nil
 		}
@@ -330,9 +328,6 @@ func scanLocalTreeWithSymlinks(localDir string, pathFilter *ignore.PathFilter) (
 				Size:     0,
 				Mtime:    float64(st.ModTime().UnixNano()) / 1e9,
 			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
 			return nil
 		}
 		if !pathFilter.ShouldSync(rel, false) {
@@ -379,7 +374,7 @@ func recordSkippedBaselineSymlinks(baseline map[string]state.SyncRecord, skipped
 	for _, sym := range shadowed {
 		result.Skipped = append(result.Skipped, models.ItemNote{
 			RelPath: sym,
-			Message: "local path is a symlink; skipping sync for this path and its descendants",
+			Message: "local path is a symlink or special file; skipping sync for this path and its descendants",
 		})
 	}
 }
@@ -401,72 +396,19 @@ func encodeTrashPath(absPath string) string {
 	return strings.Join(parts, "/")
 }
 
+// Trash, conflict copies and rollback all require a previously unused destination.
+// If the desktop Trash is on another mount, its caller uses the local fallback.
 func movePath(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	// Cross-device fallback: copy then remove.
-	info, err := os.Lstat(src)
-	if err != nil {
+	err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
+	if !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) {
 		return err
 	}
-	if info.IsDir() {
-		if err := copyDir(src, dst); err != nil {
-			return err
-		}
-		return os.RemoveAll(src)
-	}
-	if err := copyFile(src, dst, info.Mode()); err != nil {
+	// Some filesystems support hard links but lack flagged renames. Link
+	// first so an existing destination is protected on those filesystems too.
+	if err := os.Link(src, dst); err != nil {
 		return err
 	}
 	return os.Remove(src)
-}
-
-func copyFile(src, dst string, mode fs.FileMode) error {
-	in, _, err := openRegularNoFollow(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
-}
-
-func copyDir(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return os.MkdirAll(target, info.Mode())
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		return copyFile(p, target, info.Mode())
-	})
 }
 
 // truncateTrashName trims a basename (preserving extension when short) so candidate + suffix
@@ -543,8 +485,10 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 				absPath, _ := filepath.Abs(path)
 				deletionDate := time.Now().Format("2006-01-02T15:04:05")
 				infoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodeTrashPath(absPath), deletionDate)
-				if err3 := os.WriteFile(infoPath, []byte(infoContent), 0o600); err3 == nil {
-					if err4 := movePath(path, dest); err4 == nil {
+				if f, err := os.OpenFile(infoPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+					_, writeErr := f.WriteString(infoContent)
+					closeErr := f.Close()
+					if writeErr == nil && closeErr == nil && movePath(path, dest) == nil {
 						return dest, nil
 					}
 					_ = os.Remove(infoPath)
@@ -555,7 +499,7 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 
 	slog.Warn("FreeDesktop trash failed; falling back to .icloud-sync-trash", "path", path)
 	fallbackDir := filepath.Join(localDir, ".icloud-sync-trash", time.Now().UTC().Format("20060102-150405"))
-	if err := os.MkdirAll(fallbackDir, 0o755); err != nil {
+	if err := mkdirAllUnderRoot(localDir, filepath.Join(".icloud-sync-trash", filepath.Base(fallbackDir))); err != nil {
 		return "", err
 	}
 	info, statErr := os.Lstat(path)
@@ -758,6 +702,17 @@ func canonicalDirPath(dir string) string {
 			return filepath.Join(append([]string{resolved}, tail...)...)
 		}
 	}
+}
+
+// SyncPathFilter applies the same user rules and internal exclusions to scans and watches.
+func SyncPathFilter(cfg config.SyncConfig, stateDBPath string) (*ignore.PathFilter, error) {
+	filter, err := ignore.FromLocalDir(cfg.LocalDir, cfg.IgnorePatterns, cfg.IncludeFolders)
+	if err != nil {
+		return nil, err
+	}
+	filter.AddExcludedPrefix(".icloud-sync-trash")
+	excludeInternalAppDirs(filter, cfg.LocalDir, stateDBPath)
+	return filter, nil
 }
 
 func excludeInternalAppDirs(pathFilter *ignore.PathFilter, localDir, stateDBPath string) {
@@ -978,7 +933,7 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 
 func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.SyncRecord, remoteItems map[string]models.RemoteItem, dryRun bool) error {
 	appleID := strings.ToLower(strings.TrimSpace(e.Config.AppleID))
-	if appleID == "" || len(baseline) == 0 {
+	if appleID == "" {
 		return nil
 	}
 	knownRemoteIDs := make(map[string]struct{}, len(baseline))
@@ -1031,6 +986,13 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 		}()
 	}
 	localDir := e.Config.LocalDir
+	sessionRel, err := filepath.Rel(canonicalDirPath(config.GetSessionDir()), canonicalDirPath(localDir))
+	if err != nil {
+		return nil, err
+	}
+	if sessionRel == "." || filepath.IsLocal(sessionRel) {
+		return nil, fmt.Errorf("local sync root %q is inside the private iCloud session directory", localDir)
+	}
 
 	baseline, err := e.State.GetAll()
 	if err != nil {
@@ -1053,11 +1015,21 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 		return nil, err
 	}
 
-	pathFilter, err := ignore.FromLocalDir(localDir, e.Config.IgnorePatterns, e.Config.IncludeFolders)
+	pathFilter, err := SyncPathFilter(e.Config, e.State.DBPath)
 	if err != nil {
 		return nil, err
 	}
-	excludeInternalAppDirs(pathFilter, localDir, e.State.DBPath)
+	// Excluded paths are absent from both scans. Keep their durable baseline so
+	// re-enabling them still distinguishes one-sided edits from conflicts.
+	for rel, rec := range baseline {
+		inScope := pathFilter.ShouldSync(rel, rec.ItemType == models.ItemTypeFolder)
+		for parent := path.Dir(rel); inScope && parent != "." && parent != "/"; parent = path.Dir(parent) {
+			inScope = pathFilter.ShouldSync(parent, true)
+		}
+		if !inScope {
+			delete(baseline, rel)
+		}
+	}
 	filterSig := pathFilter.Signature()
 	prevFilterSig, hasFilterSig, err := e.State.GetMeta("filter_signature")
 	if err != nil {
@@ -1140,6 +1112,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 		opts.Progress.OnPhase("plan")
 	}
 	actions := planner.PlanSync(baseline, localItems, remoteItems, planner.Options{
+		VerifyContent:   opts.FullScan,
 		ConflictPolicy:  e.Config.ConflictPolicy,
 		DeletePolicy:    e.Config.DeletePolicy,
 		HashFn:          func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) },
@@ -1290,6 +1263,7 @@ func (e *Engine) runStreamingSync(
 	}
 	if len(rootFilesBase) > 0 || len(rootFilesLocal) > 0 || len(rootFilesRemote) > 0 {
 		rootActions := planner.PlanSync(rootFilesBase, rootFilesLocal, rootFilesRemote, planner.Options{
+			VerifyContent:   opts.FullScan,
 			ConflictPolicy:  e.Config.ConflictPolicy,
 			DeletePolicy:    e.Config.DeletePolicy,
 			HashFn:          hashFn,
@@ -1408,6 +1382,7 @@ func (e *Engine) runStreamingSync(
 			}
 			if len(dirFilesBase) > 0 || len(dirFilesLocal) > 0 || len(dirFilesRemote) > 0 {
 				dfActions := planner.PlanSync(dirFilesBase, dirFilesLocal, dirFilesRemote, planner.Options{
+					VerifyContent:   opts.FullScan,
 					ConflictPolicy:  e.Config.ConflictPolicy,
 					DeletePolicy:    e.Config.DeletePolicy,
 					HashFn:          hashFn,
@@ -1530,6 +1505,7 @@ func (e *Engine) runStreamingSync(
 		recordShadowed(subRemote)
 
 		subActions := planner.PlanSync(subBase, subLocal, subRemote, planner.Options{
+			VerifyContent:   opts.FullScan,
 			ConflictPolicy:  e.Config.ConflictPolicy,
 			DeletePolicy:    e.Config.DeletePolicy,
 			HashFn:          hashFn,
@@ -1897,44 +1873,21 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 	}
 
 	if expectedLocal == nil {
-		// Atomic no-clobber placement: os.Link fails with os.ErrExist if a file appeared during transfer!
-		if err := os.Link(tmpPath, localPath); err == nil {
-			_ = os.Remove(tmpPath)
-			return nil, nil
-		} else if errors.Is(err, os.ErrExist) {
-			info, lerr := os.Lstat(localPath)
-			if lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("refusing to overwrite symlink %q", relPath)
-			}
-			conflictRec, perr := preserveExisting()
-			if perr != nil {
-				return nil, perr
-			}
-			if err2 := os.Link(tmpPath, localPath); err2 == nil {
-				_ = os.Remove(tmpPath)
-				return conflictRec, nil
-			}
-			if err2 := os.Rename(tmpPath, localPath); err2 != nil {
-				return nil, err2
-			}
-			return conflictRec, nil
-		}
-		// Fallback on filesystems without hardlinks (EPERM/ENOTSUP): Lstat check + rename.
-		var conflictRec *models.ConflictRecord
-		if info, statErr := os.Lstat(localPath); statErr == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("refusing to overwrite symlink %q", relPath)
-			}
-			var perr error
-			conflictRec, perr = preserveExisting()
-			if perr != nil {
-				return nil, perr
-			}
-		}
-		if err := os.Rename(tmpPath, localPath); err != nil {
+		if err := movePath(tmpPath, localPath); !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-		return conflictRec, nil
+		info, err := os.Lstat(localPath)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("refusing to replace a symlink or special file %q", relPath)
+		}
+		rec, err := preserveExisting()
+		if err != nil {
+			return nil, err
+		}
+		return rec, movePath(tmpPath, localPath)
 	}
 
 	// File existed at scan time: re-verify immediately before replacing so an edit during transfer is preserved,
@@ -1942,9 +1895,13 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 	var conflictRec *models.ConflictRecord
 	var existingPerm fs.FileMode
 	var hasExistingPerm bool
-	if info, statErr := os.Lstat(localPath); statErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("refusing to overwrite symlink %q", relPath)
+	if info, statErr := os.Lstat(localPath); errors.Is(statErr, os.ErrNotExist) {
+		return nil, movePath(tmpPath, localPath)
+	} else if statErr != nil {
+		return nil, statErr
+	} else {
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("refusing to replace symlink or special file %q", relPath)
 		}
 		if info.IsDir() {
 			var perr error
@@ -1982,6 +1939,9 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 		if err := os.Chmod(tmpPath, existingPerm); err != nil {
 			return nil, fmt.Errorf("failed to preserve permissions on %q: %w", relPath, err)
 		}
+	}
+	if conflictRec != nil {
+		return conflictRec, movePath(tmpPath, localPath)
 	}
 	if err := os.Rename(tmpPath, localPath); err != nil {
 		return nil, err
@@ -2026,7 +1986,7 @@ func stageUploadSnapshot(localDir, relPath, expectedDirID string, maxBytes *int6
 		return "", stLstat, "", errUploadExceedsMaxSize
 	}
 
-	src, err := root.Open(relOS)
+	src, err := root.OpenFile(relOS, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -2066,6 +2026,15 @@ func stageUploadSnapshot(localDir, relPath, expectedDirID string, maxBytes *int6
 	if maxBytes != nil && written > *maxBytes {
 		cleanup()
 		return "", stBefore, "", errUploadExceedsMaxSize
+	}
+	stAfter, err := src.Stat()
+	if err != nil {
+		cleanup()
+		return "", nil, "", err
+	}
+	if written != stBefore.Size() || stAfter.Size() != written || !stBefore.ModTime().Equal(stAfter.ModTime()) {
+		cleanup()
+		return "", nil, "", fmt.Errorf("upload source %q changed during snapshot", relPath)
 	}
 	if err := snap.Close(); err != nil {
 		_ = os.Remove(snapPath)
@@ -2496,7 +2465,9 @@ func (e *Engine) executeAction(
 		if err := checkNoSymlinkComponents(localDir, relPath); err != nil {
 			return err
 		}
-		if info, err := os.Lstat(localPath); err == nil {
+		if info, err := os.Lstat(localPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		} else if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("refusing to delete symlink %q", relPath)
 			}
@@ -2520,6 +2491,9 @@ func (e *Engine) executeAction(
 					return err
 				}
 			} else {
+				if !info.Mode().IsRegular() {
+					return fmt.Errorf("refusing to delete special file %q", relPath)
+				}
 				// Revalidate file against both scan snapshot AND baseline SHA-256 so even a
 				// same-size, preserved-mtime edit made after scan is never deleted.
 				if action.LocalItem != nil {

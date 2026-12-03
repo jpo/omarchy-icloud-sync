@@ -367,9 +367,9 @@ func performLogin(cmd *cobra.Command, cfg config.SyncConfig, refresh, promptPass
 	}
 
 	ctx := cmd.Context()
+	reader := bufio.NewReader(cmd.InOrStdin())
 	var password string
 	if passwordStdin {
-		reader := bufio.NewReader(cmd.InOrStdin())
 		line, _ := reader.ReadString('\n')
 		password = strings.TrimRight(line, "\r\n")
 	} else if !promptPassword && cfg.PasswordRef != "" {
@@ -391,21 +391,19 @@ func performLogin(cmd *cobra.Command, cfg config.SyncConfig, refresh, promptPass
 		return errors.New("password cannot be empty")
 	}
 
-	if refresh {
-		_ = icloud.ClearSessionCache("")
-		fmt.Fprintln(out, "Cleared cached session cookies to force a fresh 2FA trust window.")
-	}
-
 	fmt.Fprintf(out, "Authenticating %s with iCloud...\n", cfg.AppleID)
 	client, err := icloud.NewClient(cfg.AppleID, "", cfg.ChinaMainland)
 	if err != nil {
 		return err
 	}
-	if err := client.AuthenticateWithPassword(ctx, password); err != nil {
+	login := client.AuthenticateWithPassword
+	if refresh {
+		login = client.AuthenticateFresh
+	}
+	if err := login(ctx, password); err != nil {
 		return fmt.Errorf("authentication failed: %w", err)
 	}
 
-	reader := bufio.NewReader(cmd.InOrStdin())
 	if client.Requires2FA() {
 		fmt.Fprintln(out, "Two-Factor Authentication required.")
 		if useSMS {
@@ -440,7 +438,7 @@ func performLogin(cmd *cobra.Command, cfg config.SyncConfig, refresh, promptPass
 			return errors.New("invalid 2FA verification code")
 		}
 		if err != nil {
-			fmt.Fprintf(out, "Warning: could not mark session as trusted (%v). You may be prompted for 2FA sooner.\n", err)
+			return fmt.Errorf("verification code accepted, but could not persist a trusted iCloud session: %w", err)
 		}
 	} else if client.Requires2SA() {
 		fmt.Fprintln(out, "Two-Step Authentication required.")
@@ -472,7 +470,10 @@ func performLogin(cmd *cobra.Command, cfg config.SyncConfig, refresh, promptPass
 			return err
 		}
 		ok, err := client.ValidateVerificationCode(ctx, devices[chosen], code)
-		if err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return errors.New("failed to verify code")
 		}
 	}
@@ -516,7 +517,7 @@ func newLoginCmd() *cobra.Command {
 			return performLogin(cmd, cfg, refresh, promptPassword, passwordStdin, useSMS)
 		},
 	}
-	cmd.Flags().BoolVarP(&refresh, "refresh", "r", false, "Clear cached cookies and force a fresh 2FA session")
+	cmd.Flags().BoolVarP(&refresh, "refresh", "r", false, "Force a fresh login and replace the cached session on success")
 	cmd.Flags().BoolVar(&promptPassword, "prompt-password", false, "Prompt for password instead of using 1Password")
 	cmd.Flags().BoolVar(&passwordStdin, "password-stdin", false, "Read Apple ID password from stdin")
 	cmd.Flags().BoolVar(&useSMS, "sms", false, "Request SMS verification code during 2FA")
@@ -954,7 +955,7 @@ func newSyncCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "Preview changes without applying")
-	cmd.Flags().BoolVar(&fullScan, "full", false, "Force full deep remote scan (ignore cached folder stats)")
+	cmd.Flags().BoolVar(&fullScan, "full", false, "Scan every remote folder and verify tracked local file checksums")
 	cmd.Flags().BoolVar(&rebindRoot, "rebind-root", false, "Explicitly bind the existing local_dir identity to state.db while preserving baseline and pending edits")
 	cmd.Flags().BoolVarP(&quiet, "quiet", "q", false, "Suppress live progress display")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Verbose debug logging")

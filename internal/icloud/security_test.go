@@ -351,8 +351,8 @@ func TestFailedMidLoginPreservesPreviousCachedToken(t *testing.T) {
 	}
 	AllowTestHTTPForSession(client.session)
 	client.authEndpoint = srv.URL + "/appleauth/auth"
-	if err := client.srpLogin(context.Background(), "password"); err == nil {
-		t.Fatal("expected srpLogin to fail on HTTP 503 from signin/init")
+	if err := client.AuthenticateFresh(context.Background(), "password"); err == nil {
+		t.Fatal("expected fresh login to fail on HTTP 503 from signin/init")
 	}
 
 	// Reload from disk: previous cached token MUST still be intact!
@@ -693,5 +693,84 @@ func TestUploadRejectsEmptyDocumentIDAllocation(t *testing.T) {
 	_ = os.WriteFile(localFile, []byte("hello"), 0o644)
 	if _, err := adapter.UploadFile(context.Background(), "new.txt", localFile, nil); err == nil {
 		t.Fatal("expected error when upload/web omitted document_id")
+	}
+}
+
+func TestCachedAuthenticationClassifiesAccountLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"unavailable", 503, "{}", nil},
+		{"limited", 429, "{}", models.ErrRateLimited},
+		{"expired", 421, "{}", models.ErrAuthRequired},
+		{"untrusted", 200, `{"hsaTrustedBrowser":false}`, models.ErrAuthRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			client := NewTestDriveAdapter(t, srv, t.TempDir()).Client
+			client.setupEndpoint = srv.URL
+			client.session.data["session_token"] = "cached"
+			err := client.AuthenticateCached(context.Background())
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+			} else {
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status {
+					t.Fatalf("lost server error: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionProtectsTransferDestinationAndQuery(t *testing.T) {
+	client, err := NewClient("test@example.com", t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = client.session.Do(ctx, http.MethodGet, "https://setup.icloud.com/", RequestOptions{Params: map[string]string{"token": "private-query-value"}})
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "private-query-value") {
+		t.Fatal("transport error must preserve cancellation and redact the query")
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.org/asset", nil)
+	if err := client.session.checkRedirect(req, nil); err == nil {
+		t.Fatal("accepted a redirect outside trusted transfer hosts")
+	}
+}
+
+func TestMkdirRejectsAnExistingRemoteFile(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"drivewsid": cloudDocsRootDriveID, "items": []any{map[string]any{"name": "occupied", "type": "FILE", "drivewsid": "FILE::test"}}}})
+	}))
+	defer srv.Close()
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	if _, err := adapter.Mkdir(context.Background(), "occupied"); !errors.Is(err, models.ErrRemoteChanged) {
+		t.Fatalf("expected file/folder collision, got %v", err)
+	}
+}
+
+func TestAmbiguousRootListingFailsBeforeReconciliation(t *testing.T) {
+	children := []map[string]string{
+		{"type": "FILE", "name": "report", "extension": "csv", "drivewsid": "first"},
+		{"type": "FILE", "name": "report.csv", "drivewsid": "second"},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"drivewsid": cloudDocsRootDriveID, "items": children}})
+	}))
+	defer srv.Close()
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	if _, err := adapter.ListRootEntries(context.Background(), ignore.New(nil, nil)); err == nil {
+		t.Fatal("accepted two cloud items resolving to the same local path")
 	}
 }

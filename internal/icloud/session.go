@@ -304,11 +304,8 @@ func (s *Session) PrepareNewGeneration() {
 	s.deferPersistence = true
 	s.cleared = false
 	s.clearGen = getSessionClearGen(s.sessionDir)
-	delete(s.data, "session_token")
-	delete(s.data, "trust_token")
-	delete(s.data, "scnt")
-	delete(s.data, "session_id")
-	delete(s.data, "grant_code")
+	clear(s.data)
+	s.cookies = nil
 }
 
 // CommitLogin atomically persists the staged login session and rotated generation to disk,
@@ -442,7 +439,10 @@ func (s *Session) checkRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("stopped after 10 redirects")
 	}
 	if !s.allowTestEndpoints && !strings.EqualFold(req.URL.Scheme, "https") {
-		return fmt.Errorf("refusing non-HTTPS redirect to %q", req.URL.Redacted())
+		return fmt.Errorf("refusing non-HTTPS redirect to host %q", req.URL.Hostname())
+	}
+	if !s.allowTestEndpoints && !isTrustedAppleTransferHost(req.URL.Hostname()) {
+		return fmt.Errorf("refusing redirect to untrusted host %q", req.URL.Hostname())
 	}
 	// Always re-evaluate cookies for the redirect target instead of forwarding stale Cookie headers.
 	req.Header.Del("Cookie")
@@ -624,7 +624,7 @@ func (s *Session) Do(ctx context.Context, method, rawURL string, opts RequestOpt
 		return nil, err
 	}
 	if !s.allowTestEndpoints && !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("refusing non-HTTPS request to %q", u.Redacted())
+		return nil, fmt.Errorf("refusing non-HTTPS request to host %q", u.Hostname())
 	}
 	if len(opts.Params) > 0 {
 		q := u.Query()
@@ -679,6 +679,12 @@ func (s *Session) Do(ctx context.Context, method, rawURL string, opts RequestOpt
 	if err != nil {
 		if cancel != nil {
 			cancel()
+		}
+		// net/http includes the full URL (including upload credentials) in
+		// transport errors. Only expose the host in logs and sync history.
+		var reqErr *url.Error
+		if errors.As(err, &reqErr) {
+			return nil, &url.Error{Op: reqErr.Op, URL: u.Hostname(), Err: reqErr.Err}
 		}
 		return nil, err
 	}

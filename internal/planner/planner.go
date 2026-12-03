@@ -23,6 +23,7 @@ type Options struct {
 	ConflictPolicy  config.ConflictPolicy
 	DeletePolicy    config.DeletePolicy
 	HashFn          HashFunc
+	VerifyContent   bool
 	SkippedSymlinks map[string]struct{}
 	PendingRestores map[string]struct{}
 }
@@ -47,7 +48,7 @@ func isUnderAnyPath(relPath string, prefixes map[string]struct{}) bool {
 	return false
 }
 
-func localChanged(local *models.LocalItem, base state.SyncRecord, hashFn HashFunc) bool {
+func localChanged(local *models.LocalItem, base state.SyncRecord, hashFn HashFunc, verifyContent bool) bool {
 	if local.ItemType != base.ItemType {
 		return true
 	}
@@ -57,23 +58,13 @@ func localChanged(local *models.LocalItem, base state.SyncRecord, hashFn HashFun
 	if base.LocalSize == nil || local.Size != *base.LocalSize {
 		return true
 	}
-	if base.LocalMtime == nil || math.Abs(local.Mtime-*base.LocalMtime) > LocalMtimeToleranceSeconds {
-		if hashFn != nil && base.LocalSHA256 != nil && *base.LocalSHA256 != "" {
-			if digest, err := hashFn(local); err == nil {
-				return digest != *base.LocalSHA256
-			}
-		}
-		return true
+	mtimeChanged := base.LocalMtime == nil || math.Abs(local.Mtime-*base.LocalMtime) > LocalMtimeToleranceSeconds
+	racyMtime := base.LastSyncedAt > 0 && math.Abs(local.Mtime-base.LastSyncedAt) <= MtimeToleranceSeconds
+	if (mtimeChanged || racyMtime || verifyContent) && hashFn != nil && base.LocalSHA256 != nil && *base.LocalSHA256 != "" {
+		digest, err := hashFn(local)
+		return err != nil || digest != *base.LocalSHA256
 	}
-	// Racy-mtime guard: if the file's mtime is within the coarse-tick window of LastSyncedAt,
-	// confirm content via SHA-256 so same-size edits right after a sync are never missed.
-	if hashFn != nil && base.LocalSHA256 != nil && *base.LocalSHA256 != "" &&
-		base.LastSyncedAt > 0 && math.Abs(local.Mtime-base.LastSyncedAt) <= MtimeToleranceSeconds {
-		if digest, err := hashFn(local); err == nil {
-			return digest != *base.LocalSHA256
-		}
-	}
-	return false
+	return mtimeChanged
 }
 
 func remoteChanged(remote *models.RemoteItem, base state.SyncRecord) bool {
@@ -350,7 +341,7 @@ func PlanSync(
 
 		// Case 4: Deleted remotely, still present locally
 		if remote == nil && local != nil {
-			if localChanged(local, base, opts.HashFn) {
+			if localChanged(local, base, opts.HashFn, true) {
 				kind := models.ActionUpload
 				if local.ItemType == models.ItemTypeFolder {
 					kind = models.ActionMkdirRemote
@@ -375,8 +366,8 @@ func PlanSync(
 		}
 
 		// Case 5: Present on both sides AND in baseline
-		lChanged := localChanged(local, base, opts.HashFn)
 		rChanged := remoteChanged(remote, base)
+		lChanged := localChanged(local, base, opts.HashFn, rChanged || opts.VerifyContent)
 
 		if _, pendingRestore := opts.PendingRestores[relPath]; pendingRestore {
 			if local.ItemType == models.ItemTypeFile && remote.ItemType == models.ItemTypeFile {

@@ -19,7 +19,6 @@ import (
 	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/engine"
 	"github.com/jpo/icloud-sync/internal/icloud"
-	"github.com/jpo/icloud-sync/internal/ignore"
 	"github.com/jpo/icloud-sync/internal/models"
 	"github.com/jpo/icloud-sync/internal/notify"
 	"github.com/jpo/icloud-sync/internal/state"
@@ -48,8 +47,6 @@ type SyncDaemon struct {
 	dirty         bool
 	lastFSEvent   time.Time
 	forceSync     bool
-	suppressUntil time.Time
-	isSyncing     bool
 	cancelActive  context.CancelFunc
 
 	stopOnce sync.Once
@@ -123,12 +120,6 @@ func (d *SyncDaemon) markDirty() {
 	d.wake()
 }
 
-func (d *SyncDaemon) isSuppressed() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.isSyncing || time.Now().Before(d.suppressUntil)
-}
-
 func nowFloat() float64 {
 	return float64(time.Now().UnixNano()) / 1e9
 }
@@ -136,17 +127,6 @@ func nowFloat() float64 {
 // RunOnce executes a single sync cycle and returns (succeeded, recommendedBackoff).
 func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	startedAt := nowFloat()
-	d.mu.Lock()
-	d.isSyncing = true
-	d.mu.Unlock()
-
-	defer func() {
-		d.mu.Lock()
-		d.suppressUntil = time.Now().Add(1500 * time.Millisecond)
-		d.isSyncing = false
-		d.mu.Unlock()
-	}()
-
 	pollInterval := time.Duration(d.Config.PollIntervalSeconds) * time.Second
 
 	lock, err := engine.AcquireSyncLock(d.LockPath, false)
@@ -342,7 +322,11 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 	if err != nil {
 		localRoot = d.Config.LocalDir
 	}
-	pathFilter, err := ignore.FromLocalDir(localRoot, d.Config.IgnorePatterns, d.Config.IncludeFolders)
+	localRoot, err = filepath.EvalSymlinks(localRoot)
+	if err != nil {
+		return err
+	}
+	pathFilter, err := engine.SyncPathFilter(d.Config, d.StateDBPath)
 	if err != nil {
 		return err
 	}
@@ -399,18 +383,23 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 				if isDir && ev.Has(fsnotify.Create) {
 					addWatchTree(ev.Name)
 				}
-				if d.isSuppressed() {
-					continue
-				}
 				relOS, err := filepath.Rel(localRoot, ev.Name)
 				if err != nil {
 					continue
 				}
 				rel := filepath.ToSlash(relOS)
-				if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+				if rel == "" || rel == "." || !filepath.IsLocal(relOS) {
 					continue
 				}
-				if pathFilter.ShouldSync(rel, isDir) {
+				if rel == ".icloudignore" {
+					if updated, err := engine.SyncPathFilter(d.Config, d.StateDBPath); err == nil {
+						pathFilter = updated
+						addWatchTree(localRoot)
+					}
+					d.markDirty()
+					continue
+				}
+				if pathFilter.ShouldSync(rel, isDir) || (statErr != nil && pathFilter.ShouldSync(rel, true)) {
 					slog.Debug("local fs event", "op", ev.Op.String(), "path", rel)
 					d.markDirty()
 				}

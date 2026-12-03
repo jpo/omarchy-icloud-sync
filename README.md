@@ -10,7 +10,7 @@ Two-way **iCloud Drive** sync CLI and `systemd --user` background daemon for Lin
 - **Two-way 3-way-merge sync** backed by a local SQLite baseline (`~/.local/state/icloud-sync/state.db`) so edits, additions, deletions, and conflicts are tracked accurately.
 - **Zero-data-loss defaults**:
   - Conflicts default to `keep-both` (preserves your local copy as `<name>.conflict-<host>-<timestamp><ext>` and downloads the remote version).
-  - Remote deletions move local files to the FreeDesktop Trash (`~/.local/share/Trash`) by default instead of hard-deleting them.
+  - Remote deletions move local files to the FreeDesktop Trash by default. If that Trash is on another filesystem or unavailable, the sync uses `.icloud-sync-trash/` inside the local sync root. This recovery directory is excluded from sync.
   - Files modified on one side and deleted on the other are preserved rather than destroyed.
   - The SQLite baseline is bound to your canonical `local_dir` and `apple_id` so switching configs never triggers accidental deletions.
 - **Smallest-first streaming & checkpointed sync**: Scans and syncs smaller folders first, expands very large folders (`>= 500` files) by one level, skips empty and fingerprint-unchanged folders, and runs parallel transfers with per-subtree SQLite checkpoints.
@@ -115,7 +115,7 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync logout` | Clear cached iCloud session cookies |
 | `icloud-sync ls [PATH]` | List files and folders in remote iCloud Drive |
 | `icloud-sync du [PATH]` | Show server-side file counts and storage usage for a remote folder |
-| `icloud-sync sync [--dry-run] [--full]` | Run a single two-way sync cycle (fast incremental scan by default) |
+| `icloud-sync sync [--dry-run] [--full]` | Run an incremental two-way sync. `--full` lists remote folders afresh and checks tracked local files against their saved checksums. |
 | `icloud-sync daemon` | Run continuous local watcher + remote polling loop |
 | `icloud-sync status` | Show config, auth session age, tracked items, last sync, and service state |
 | `icloud-sync service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the `systemd --user` service |

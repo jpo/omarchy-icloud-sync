@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3560,5 +3561,76 @@ func TestFailedFilterSignatureWriteRollsBackFolderCacheAndReturnsError(t *testin
 	}
 	if len(fc) != 0 {
 		t.Fatalf("folder_cache persisted fingerprints despite failed filter_signature commit: %+v", fc)
+	}
+}
+
+func TestTemporarilyExcludedFileRetainsThreeWayBaseline(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "local")
+	cfg.ConflictPolicy = config.ConflictPreferRemote
+	remote := newFakeRemote()
+	remote.addFile("note.txt", []byte("original"))
+	st, err := state.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	syncFiles := func() {
+		t.Helper()
+		res, err := engine.New(cfg, st, remote).RunSync(context.Background(), engine.SyncOptions{})
+		if err != nil || len(res.Errors) != 0 {
+			t.Fatalf("sync: %+v, %v", res, err)
+		}
+	}
+	syncFiles()
+	cfg.IncludeFolders = []string{"another-folder"}
+	syncFiles()
+	if err := os.WriteFile(filepath.Join(cfg.LocalDir, "note.txt"), []byte("local edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.IncludeFolders = nil
+	syncFiles()
+	if got := string(remote.files["note.txt"]); got != "local edit" {
+		t.Fatalf("one-sided edit lost: cloud has %q", got)
+	}
+}
+
+func TestRemoteDownloadLeavesLocalFIFOInPlace(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = t.TempDir()
+	p := filepath.Join(cfg.LocalDir, "pipe")
+	if err := syscall.Mkfifo(p, 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rem := newFakeRemote()
+	rem.addFile("pipe", []byte("remote bytes"))
+	res, err := engine.New(cfg, st, rem).RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil || len(res.ActionsPlanned) != 0 {
+		t.Fatalf("unexpected reconciliation: %+v, %v", res, err)
+	}
+	fi, err := os.Lstat(p)
+	if err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO was replaced: %v", err)
+	}
+}
+
+func TestSessionDirectoryCannotBeUsedAsSyncRoot(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = config.GetSessionDir()
+	st, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, err = engine.New(cfg, st, newFakeRemote()).RunSync(context.Background(), engine.SyncOptions{DryRun: true})
+	if err == nil || !strings.Contains(err.Error(), "private iCloud session directory") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package ignore_test
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/jpo/icloud-sync/internal/config"
@@ -160,5 +161,15 @@ func TestRecursiveGlobPrefixPatternsMatchWildcards(t *testing.T) {
 		if f.IsIgnored(p) {
 			t.Errorf("expected %q NOT to be ignored", p)
 		}
+	}
+}
+
+func TestIgnoreRulesRejectFIFO(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, ".icloudignore"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ignore.FromLocalDir(dir, nil, nil); err == nil {
+		t.Fatal("expected a regular-file error")
 	}
 }

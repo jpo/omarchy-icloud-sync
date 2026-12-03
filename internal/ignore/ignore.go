@@ -5,11 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // PathFilter filters relative POSIX paths against ignore globs, literal excluded prefixes, and include_folders.
@@ -70,7 +72,19 @@ func FromLocalDir(localDir string, ignorePatterns, includeFolders []string) (*Pa
 			return nil, fmt.Errorf("failed to stat %s: %w", ignoreFile, err)
 		}
 	} else {
-		data, err := os.ReadFile(ignoreFile)
+		f, err := os.OpenFile(ignoreFile, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open %s: %w", ignoreFile, err)
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s must be a regular file", ignoreFile)
+		}
+		data, err := io.ReadAll(f)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read %s: %w", ignoreFile, err)
 		}

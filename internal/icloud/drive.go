@@ -570,12 +570,16 @@ func (a *DriveAdapter) findChild(ctx context.Context, parent *DriveNode, name st
 		}
 		return nil, err
 	}
-	for _, c := range children {
-		if c.Name() == name {
-			return c, nil
+	var match *DriveNode
+	for _, child := range children {
+		if child.Name() == name {
+			if match != nil {
+				return nil, fmt.Errorf("ambiguous remote name %q in %q", name, parent.Name())
+			}
+			match = child
 		}
 	}
-	return nil, nil
+	return match, nil
 }
 
 func (a *DriveAdapter) resolveNode(ctx context.Context, relPath string, refreshRoot bool) (*DriveNode, error) {
@@ -684,6 +688,9 @@ func (a *DriveAdapter) ListRootEntries(ctx context.Context, pathFilter *ignore.P
 		if !pathFilter.ShouldSync(name, isFolder) {
 			continue
 		}
+		if _, exists := out[name]; exists {
+			return nil, fmt.Errorf("ambiguous remote path %q", name)
+		}
 		a.setCachedNode(name, child)
 		out[name] = nodeToRemoteItem(name, child)
 	}
@@ -731,6 +738,9 @@ func (a *DriveAdapter) ListDirectChildren(ctx context.Context, relPath string, p
 		isFolder := child.Type() == "folder" || child.Type() == "app_library"
 		if !pathFilter.ShouldSync(childRel, isFolder) {
 			continue
+		}
+		if _, exists := out[childRel]; exists {
+			return nil, fmt.Errorf("ambiguous remote path %q", childRel)
 		}
 		a.setCachedNode(childRel, child)
 		out[childRel] = nodeToRemoteItem(childRel, child)
@@ -945,6 +955,9 @@ func (a *DriveAdapter) ingestRawChildren(
 		if !pathFilter.ShouldSync(relPath, isFolder) {
 			continue
 		}
+		if _, exists := items[relPath]; exists {
+			return fmt.Errorf("ambiguous remote path %q", relPath)
+		}
 		remItem := nodeToRemoteItem(relPath, child)
 		a.setCachedNode(relPath, child)
 		items[relPath] = remItem
@@ -967,7 +980,7 @@ func (a *DriveAdapter) ingestRawChildren(
 			cid := child.DrivewsID()
 			if cid != "" {
 				if _, exists := seen[cid]; exists {
-					continue
+					return fmt.Errorf("duplicate remote folder identity at %q", relPath)
 				}
 				seen[cid] = struct{}{}
 			}
@@ -1412,6 +1425,9 @@ func (a *DriveAdapter) Mkdir(ctx context.Context, relPath string) (models.Remote
 		if existing == nil {
 			return models.RemoteItem{}, fmt.Errorf("created remote folder %q but could not resolve it", built)
 		}
+		if existing.Type() != "folder" && existing.Type() != "app_library" {
+			return models.RemoteItem{}, fmt.Errorf("%w: remote path %q is occupied by a %s", models.ErrRemoteChanged, built, existing.Type())
+		}
 		a.setCachedNode(built, existing)
 		current = existing
 	}
@@ -1730,6 +1746,9 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 		ContentType:    mpContentType,
 		AllowRedirects: true,
 	})
+	// If the request was rejected before the transport consumed the body,
+	// release the multipart writer before waiting for it.
+	_ = pr.Close()
 	writeErr := <-errCh
 	if err != nil {
 		return "", err
@@ -1918,10 +1937,10 @@ func (a *DriveAdapter) Delete(ctx context.Context, remote models.RemoteItem, use
 		}
 		freshNode := &DriveNode{Data: merged}
 		a.setCachedNode(remote.RelPath, freshNode)
-		if et := freshNode.ETag(); et != nil {
-			return *et, nil
+		if et, ok := fresh["etag"].(string); ok && et != "" {
+			return et, nil
 		}
-		return "", nil
+		return "", fmt.Errorf("%w: missing fresh etag for folder %q", models.ErrRemoteChanged, remote.RelPath)
 	}
 
 	etag := ""

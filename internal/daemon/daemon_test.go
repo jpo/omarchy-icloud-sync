@@ -85,8 +85,7 @@ func TestDaemonBackoffNotBypassedByFSEvents(t *testing.T) {
 	for calls.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	// Wait past the 1.5s echo suppression window, then touch a local file
-	time.Sleep(1700 * time.Millisecond)
+	// An edit during auth backoff must respect the retry deadline.
 	if err := os.WriteFile(filepath.Join(cfg.LocalDir, "edit.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -403,5 +402,56 @@ func TestDaemonTransferAuthAndRateLimitErrorsStopTransfersAndBackoff(t *testing.
 				t.Fatalf("last run status = %q, want %q (msg=%q)", last.Status, tc.wantStatus, last.Message)
 			}
 		})
+	}
+}
+
+type editDuringScanRemote struct {
+	daemonTransferErrorRemote
+	localPath string
+	scans     atomic.Int32
+	uploaded  chan string
+}
+
+func (r *editDuringScanRemote) ListTree(context.Context, *ignore.PathFilter, engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	if r.scans.Add(1) == 1 {
+		return nil, os.WriteFile(r.localPath, []byte("edited during sync"), 0600)
+	}
+	return nil, nil
+}
+
+func (r *editDuringScanRemote) UploadFile(_ context.Context, rel, localPath string, _ *models.RemoteItem) (models.RemoteItem, error) {
+	b, err := os.ReadFile(localPath)
+	if err != nil {
+		return models.RemoteItem{}, err
+	}
+	r.uploaded <- string(b)
+	return models.RemoteItem{ItemType: models.ItemTypeFile, RelPath: rel, Size: int64(len(b))}, nil
+}
+
+func TestDaemonSyncsEditsMadeAfterLocalScan(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "local")
+	cfg.DebounceSeconds = 1
+	rem := &editDuringScanRemote{localPath: filepath.Join(cfg.LocalDir, "edit.txt"), uploaded: make(chan string, 1)}
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: filepath.Join(tmp, "state.db"), LockPath: filepath.Join(tmp, "sync.lock"),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) { return rem, nil },
+	})
+	done := make(chan error, 1)
+	go func() { done <- d.RunForever(context.Background(), false) }()
+	defer func() {
+		d.RequestStop()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case got := <-rem.uploaded:
+		if got != "edited during sync" {
+			t.Fatalf("uploaded %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight edit did not trigger a follow-up before polling")
 	}
 }
