@@ -80,6 +80,12 @@ func remoteChanged(remote *models.RemoteItem, base state.SyncRecord) bool {
 		return true
 	}
 	if remote.ItemType == models.ItemTypeFolder {
+		if base.RemoteID != nil && *base.RemoteID != "" && remote.RemoteID != "" && remote.RemoteID != *base.RemoteID {
+			return true
+		}
+		if base.RemoteDrivewsID != nil && *base.RemoteDrivewsID != "" && remote.DrivewsID != "" && remote.DrivewsID != *base.RemoteDrivewsID {
+			return true
+		}
 		return false
 	}
 	if base.RemoteID != nil && *base.RemoteID != "" && remote.RemoteID != *base.RemoteID {
@@ -229,6 +235,9 @@ func PlanSync(
 					LocalItem: local,
 				})
 			} else if remote != nil && local == nil {
+				if isUnderAnyPath(relPath, opts.SkippedSymlinks) {
+					continue
+				}
 				kind := models.ActionDownload
 				if remote.ItemType == models.ItemTypeFolder {
 					kind = models.ActionMkdirLocal
@@ -296,6 +305,9 @@ func PlanSync(
 
 		// Case 3: Deleted locally, still present remotely
 		if local == nil && remote != nil {
+			if isUnderAnyPath(relPath, opts.SkippedSymlinks) {
+				continue
+			}
 			if remoteChanged(remote, base) {
 				kind := models.ActionDownload
 				if remote.ItemType == models.ItemTypeFolder {
@@ -308,7 +320,7 @@ func PlanSync(
 					Reason:     "deleted locally but modified remotely; preserving remote",
 					RemoteItem: remote,
 				})
-			} else if opts.DeletePolicy != config.DeleteIgnore && !remote.IsAppLibrary && !isUnderAnyPath(relPath, opts.SkippedSymlinks) {
+			} else if opts.DeletePolicy != config.DeleteIgnore && !remote.IsAppLibrary {
 				actions = append(actions, models.SyncAction{
 					Kind:       models.ActionDeleteRemote,
 					RelPath:    relPath,
@@ -387,6 +399,15 @@ func PlanSync(
 					LocalItem:  local,
 					RemoteItem: remote,
 				})
+			} else if local.ItemType == models.ItemTypeFolder && remote.ItemType == models.ItemTypeFolder {
+				actions = append(actions, models.SyncAction{
+					Kind:       models.ActionRecordOnly,
+					RelPath:    relPath,
+					ItemType:   models.ItemTypeFolder,
+					Reason:     "remote folder identity changed",
+					LocalItem:  local,
+					RemoteItem: remote,
+				})
 			} else if local.ItemType != remote.ItemType {
 				actions = append(actions, models.SyncAction{
 					Kind:       models.ActionConflictKeepBoth,
@@ -418,7 +439,7 @@ func PlanSync(
 		}
 	}
 
-	actions = suppressUnsafeFolderDeletes(actions, allPaths, localItems, remoteItems)
+	actions = suppressUnsafeFolderDeletes(actions, allPaths, localItems, remoteItems, opts.SkippedSymlinks)
 
 	sort.Slice(actions, func(i, j int) bool {
 		ki, kj := actionSortKey(actions[i]), actionSortKey(actions[j])
@@ -445,15 +466,125 @@ func markAncestors(relPath string, dst map[string]struct{}) {
 }
 
 // suppressUnsafeFolderDeletes prevents deleting a parent folder when any descendant
-// is being preserved, uploaded, downloaded, or kept untouched on that side.
+// is being preserved, uploaded, downloaded, or kept untouched on that side, and ensures
+// descendants of keep-both folder conflicts are restored instead of deleted.
 func suppressUnsafeFolderDeletes(
 	actions []models.SyncAction,
 	allPaths []string,
 	localItems map[string]models.LocalItem,
 	remoteItems map[string]models.RemoteItem,
+	skippedSymlinks map[string]struct{},
 ) []models.SyncAction {
-	actionByPath := make(map[string]models.ActionKind, len(actions))
+	// Track local folders being moved aside by a keep-both conflict (local folder vs remote file,
+	// or both sides replaced a tracked file with folders), and remote folders being preserved by
+	// a keep-both conflict (including local file replacing a tracked remote folder).
+	movedLocalFolders := make(map[string]models.ItemType)
+	preservedRemoteFolders := make(map[string]struct{})
 	for _, a := range actions {
+		if a.Kind != models.ActionConflictKeepBoth {
+			continue
+		}
+		if a.LocalItem != nil && a.LocalItem.ItemType == models.ItemTypeFolder {
+			movedLocalFolders[a.RelPath+"/"] = a.ItemType
+		}
+		if a.ItemType == models.ItemTypeFolder && a.RemoteItem != nil && a.RemoteItem.ItemType == models.ItemTypeFolder {
+			preservedRemoteFolders[a.RelPath+"/"] = struct{}{}
+		}
+	}
+
+	movedAncestorRemoteType := func(relPath string) (models.ItemType, bool) {
+		for pfx, remType := range movedLocalFolders {
+			if strings.HasPrefix(relPath, pfx) {
+				return remType, true
+			}
+		}
+		return "", false
+	}
+	isUnderPreservedRemoteFolder := func(relPath string) bool {
+		for pfx := range preservedRemoteFolders {
+			if strings.HasPrefix(relPath, pfx) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// First pass: rewrite descendant actions under conflicted folders so keep-both never deletes
+	// remote children of a preserved remote folder or uploads children of a moved-aside local folder.
+	rewritten := make([]models.SyncAction, 0, len(actions))
+	handledPaths := make(map[string]struct{}, len(actions))
+	for _, a := range actions {
+		if isUnderPreservedRemoteFolder(a.RelPath) && a.Kind == models.ActionDeleteRemote {
+			if a.RemoteItem != nil && !isUnderAnyPath(a.RelPath, skippedSymlinks) {
+				if a.RemoteItem.ItemType == models.ItemTypeFolder {
+					a.Kind = models.ActionMkdirLocal
+					a.ItemType = models.ItemTypeFolder
+				} else {
+					a.Kind = models.ActionDownload
+					a.ItemType = models.ItemTypeFile
+				}
+				a.LocalItem = nil
+				a.Reason = "remote descendant of conflicted folder"
+				rewritten = append(rewritten, a)
+				handledPaths[a.RelPath] = struct{}{}
+			}
+			continue
+		}
+		if remParentType, moved := movedAncestorRemoteType(a.RelPath); moved {
+			switch a.Kind {
+			case models.ActionUpload, models.ActionMkdirRemote, models.ActionDeleteLocal:
+				continue
+			case models.ActionRecordOnly, models.ActionConflictKeepBoth, models.ActionDownload, models.ActionMkdirLocal:
+				if remParentType != models.ItemTypeFolder || a.RemoteItem == nil || isUnderAnyPath(a.RelPath, skippedSymlinks) {
+					continue
+				}
+				if a.RemoteItem.ItemType == models.ItemTypeFolder {
+					a.Kind = models.ActionMkdirLocal
+					a.ItemType = models.ItemTypeFolder
+				} else {
+					a.Kind = models.ActionDownload
+					a.ItemType = models.ItemTypeFile
+				}
+				a.LocalItem = nil
+				a.Reason = "remote descendant of conflicted folder"
+			}
+		}
+		rewritten = append(rewritten, a)
+		handledPaths[a.RelPath] = struct{}{}
+	}
+
+	// If a keep-both conflict preserves a remote folder while delete_policy == ignore suppressed
+	// Case 3 actions for its remote descendants, still restore those remote descendants locally.
+	if len(preservedRemoteFolders) > 0 {
+		for _, p := range allPaths {
+			if _, ok := handledPaths[p]; ok {
+				continue
+			}
+			if !isUnderPreservedRemoteFolder(p) || isUnderAnyPath(p, skippedSymlinks) {
+				continue
+			}
+			remVal, hasRemote := remoteItems[p]
+			if !hasRemote {
+				continue
+			}
+			rem := remVal
+			kind := models.ActionDownload
+			if rem.ItemType == models.ItemTypeFolder {
+				kind = models.ActionMkdirLocal
+			}
+			rewritten = append(rewritten, models.SyncAction{
+				Kind:       kind,
+				RelPath:    p,
+				ItemType:   rem.ItemType,
+				Reason:     "remote descendant of conflicted folder",
+				RemoteItem: &rem,
+			})
+			handledPaths[p] = struct{}{}
+		}
+	}
+
+	actionByPath := make(map[string]models.ActionKind, len(rewritten))
+	for _, a := range rewritten {
 		actionByPath[a.RelPath] = a.Kind
 	}
 
@@ -487,31 +618,8 @@ func suppressUnsafeFolderDeletes(
 		}
 	}
 
-	// Track local folders being moved aside by a keep-both conflict (either local folder vs
-	// remote file, OR both sides replaced a tracked file with folders). Once moved aside into a
-	// conflict copy, their old local descendants no longer exist at relPath:
-	// - uploads/mkdirs of moved descendants must be skipped;
-	// - record_only/conflict actions for remote descendants must download/mkdir fresh instead
-	//   of marking a now-missing local child as synced (which would delete it on the next sync!).
-	movedLocalFolders := make(map[string]models.ItemType)
-	for _, a := range actions {
-		if a.Kind == models.ActionConflictKeepBoth &&
-			a.LocalItem != nil && a.LocalItem.ItemType == models.ItemTypeFolder {
-			movedLocalFolders[a.RelPath+"/"] = a.ItemType
-		}
-	}
-
-	movedAncestorRemoteType := func(relPath string) (models.ItemType, bool) {
-		for pfx, remType := range movedLocalFolders {
-			if strings.HasPrefix(relPath, pfx) {
-				return remType, true
-			}
-		}
-		return "", false
-	}
-
-	filtered := actions[:0]
-	for _, a := range actions {
+	filtered := rewritten[:0]
+	for _, a := range rewritten {
 		if a.Kind == models.ActionDeleteRemote && a.ItemType == models.ItemTypeFolder {
 			if _, protected := keepRemoteFolder[a.RelPath]; protected {
 				continue
@@ -520,25 +628,6 @@ func suppressUnsafeFolderDeletes(
 		if a.Kind == models.ActionDeleteLocal && a.ItemType == models.ItemTypeFolder {
 			if _, protected := keepLocalFolder[a.RelPath]; protected {
 				continue
-			}
-		}
-		if remParentType, moved := movedAncestorRemoteType(a.RelPath); moved {
-			switch a.Kind {
-			case models.ActionUpload, models.ActionMkdirRemote, models.ActionDeleteLocal:
-				continue
-			case models.ActionRecordOnly, models.ActionConflictKeepBoth, models.ActionDownload, models.ActionMkdirLocal:
-				if remParentType != models.ItemTypeFolder || a.RemoteItem == nil {
-					continue
-				}
-				if a.RemoteItem.ItemType == models.ItemTypeFolder {
-					a.Kind = models.ActionMkdirLocal
-					a.ItemType = models.ItemTypeFolder
-				} else {
-					a.Kind = models.ActionDownload
-					a.ItemType = models.ItemTypeFile
-				}
-				a.LocalItem = nil
-				a.Reason = "remote descendant of conflicted folder"
 			}
 		}
 		filtered = append(filtered, a)

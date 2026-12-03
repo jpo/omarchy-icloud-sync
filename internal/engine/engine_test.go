@@ -889,6 +889,14 @@ func TestCancelStopsQueuedDeletes(t *testing.T) {
 	}
 }
 
+type nonStreamingRemote struct {
+	*fakeRemote
+}
+
+func (r nonStreamingRemote) ListTree(ctx context.Context, pf *ignore.PathFilter, opts engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	return r.fakeRemote.ListTree(ctx, pf, opts)
+}
+
 func TestSecurityRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 	tmp := t.TempDir()
 	outsideDir := filepath.Join(tmp, "outside")
@@ -902,12 +910,19 @@ func TestSecurityRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rem := newFakeRemote()
-	// 1. Direct path traversal entry
-	rem.addFile("../pwned.txt", []byte("evil"))
-	// 2. Entry targeting the symlinked directory inside localDir
-	rem.addFolder("escape_dir", 1, 16)
-	rem.addFile("escape_dir/injected.txt", []byte("evil-via-symlink"))
+	baseRem := newFakeRemote()
+	// 1. Direct path traversal entry (use non-streaming wrapper so "../pwned.txt" reaches the planner/executor)
+	baseRem.addFile("../pwned.txt", []byte("evil"))
+	// 2. Entry targeting the pre-existing symlinked directory inside localDir (suppressed cleanly at plan time)
+	baseRem.addFolder("escape_dir", 1, 16)
+	baseRem.addFile("escape_dir/injected.txt", []byte("evil-via-symlink"))
+	// 3. Entry targeting a symlink planted after ScanLocalTree (blocked at execution time by checkNoSymlinkComponents)
+	baseRem.addFile("race_escape/injected2.txt", []byte("evil-via-race-symlink"))
+
+	// Wrap so only RemoteDriveBackend (not StreamingDriveBackend) is satisfied.
+	var rem engine.RemoteDriveBackend = struct {
+		engine.RemoteDriveBackend
+	}{RemoteDriveBackend: nonStreamingRemote{fakeRemote: baseRem}}
 
 	st, err := state.Open(dbPath)
 	if err != nil {
@@ -919,18 +934,29 @@ func TestSecurityRejectsPathTraversalAndSymlinkEscape(t *testing.T) {
 	cfg.LocalDir = localDir
 	eng := engine.New(cfg, st, rem)
 
-	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{
+		Progress: &engine.SyncProgress{
+			OnPhase: func(phase string) {
+				if phase == "scan_remote" {
+					_ = os.Symlink(outsideDir, filepath.Join(localDir, "race_escape"))
+				}
+			},
+		},
+	})
 	if err != nil {
 		t.Fatalf("RunSync returned fatal error: %v", err)
 	}
-	if len(res.Errors) == 0 {
-		t.Fatalf("expected security errors for traversal/symlink targets, got none: %+v", res)
+	if len(res.Errors) < 2 {
+		t.Fatalf("expected security errors for traversal and mid-sync symlink targets, got: %+v", res)
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "pwned.txt")); !os.IsNotExist(err) {
 		t.Fatal("path traversal wrote file outside localDir!")
 	}
 	if _, err := os.Stat(filepath.Join(outsideDir, "injected.txt")); !os.IsNotExist(err) {
 		t.Fatal("symlink escape wrote file outside localDir!")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "injected2.txt")); !os.IsNotExist(err) {
+		t.Fatal("mid-sync symlink escape wrote file outside localDir!")
 	}
 }
 
@@ -2188,5 +2214,387 @@ func TestRecreatedEmptyRootPersistsNewIdentityBeforePopulatingBaseline(t *testin
 	// Run 3: baseline is now populated; root identity MUST match and succeed cleanly!
 	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
 		t.Fatalf("Run 3 rejected recreated root after empty-drive sync: %v", err)
+	}
+}
+
+func TestKeepBothFileReplacingTrackedFolderPreservesAndRestoresRemoteChildren(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("doc", 1, 11)
+	rem.addFile("doc/child", []byte("cloud-child"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace the local tracked directory "doc" with a regular file "doc".
+	if err := os.RemoveAll(filepath.Join(localDir, "doc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "doc"), []byte("local-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Errors) != 0 {
+		t.Fatalf("expected zero errors, got %+v", res.Errors)
+	}
+	if len(res.DeletedRemote) != 0 {
+		t.Fatalf("keep-both deleted remote descendants of conflicted folder: %v", res.DeletedRemote)
+	}
+	if string(rem.files["doc/child"]) != "cloud-child" {
+		t.Fatalf("remote doc/child missing or altered: %q", rem.files["doc/child"])
+	}
+	gotChild, err := os.ReadFile(filepath.Join(localDir, "doc", "child"))
+	if err != nil || string(gotChild) != "cloud-child" {
+		t.Fatalf("expected local doc/child to be restored, err=%v data=%q", err, gotChild)
+	}
+	if len(res.Conflicts) != 1 || res.Conflicts[0].OriginalPath != "doc" {
+		t.Fatalf("expected conflict copy for doc, got %+v", res.Conflicts)
+	}
+	gotConflict, err := os.ReadFile(filepath.Join(localDir, filepath.FromSlash(res.Conflicts[0].ConflictCopy)))
+	if err != nil || string(gotConflict) != "local-file" {
+		t.Fatalf("expected local file preserved in conflict copy, err=%v data=%q", err, gotConflict)
+	}
+}
+
+func TestDownloadIntoReplacedRootAbortsWithoutCommittingBaseline(t *testing.T) {
+	for _, workers := range []int{1, 2} {
+		name := "sequential"
+		if workers > 1 {
+			name = "parallel"
+		}
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			localDir := filepath.Join(tmp, "iCloud")
+			realBackup := filepath.Join(tmp, "iCloud-real")
+			dbPath := filepath.Join(tmp, "state.db")
+
+			rem := newFakeRemote()
+			rem.addFile("seed.txt", []byte("seed"))
+
+			st, err := state.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			cfg := config.DefaultConfig()
+			cfg.LocalDir = localDir
+			cfg.DeletePolicy = config.DeleteHard
+			cfg.TransferWorkers = workers
+			eng := engine.New(cfg, st, rem)
+			if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+			rem.addFile("fresh1.txt", []byte("hello-1"))
+			rem.addFile("fresh2.txt", []byte("hello-2"))
+
+			swapped := false
+			_, err = eng.RunSync(context.Background(), engine.SyncOptions{
+				Progress: &engine.SyncProgress{
+					OnActionStart: func(_, _ int, action models.SyncAction) {
+						if action.Kind == models.ActionDownload && !swapped {
+							swapped = true
+							_ = os.Rename(localDir, realBackup)
+							_ = os.MkdirAll(localDir, 0o755)
+						}
+					},
+				},
+			})
+			if err == nil {
+				t.Fatal("expected download into replaced root to abort with root identity error")
+			}
+
+			// Restore the original root and run again: fresh files must download, NOT be deleted remotely!
+			_ = os.RemoveAll(localDir)
+			if err := os.Rename(realBackup, localDir); err != nil {
+				t.Fatal(err)
+			}
+			res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+			if err != nil {
+				t.Fatalf("sync after restoring original root failed: %v", err)
+			}
+			if len(res2.DeletedRemote) != 0 {
+				t.Fatalf("cloud files were deleted after restoring original root: %v", res2.DeletedRemote)
+			}
+			if string(rem.files["fresh1.txt"]) != "hello-1" || string(rem.files["fresh2.txt"]) != "hello-2" {
+				t.Fatalf("cloud files missing after recovery: %+v", rem.files)
+			}
+		})
+	}
+}
+
+func TestRestoredLocalFileBeforeRemoteDeleteIsNotDeletedFromCloud(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("dir", 1, 7)
+	rem.addFile("dir/file.txt", []byte("restore"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move dir out before scan so planner schedules delete_remote for dir/file.txt and dir.
+	outside := filepath.Join(tmp, "moved-dir")
+	if err := os.Rename(filepath.Join(localDir, "dir"), outside); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := false
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{
+		Progress: &engine.SyncProgress{
+			OnActionStart: func(_, _ int, action models.SyncAction) {
+				if action.Kind == models.ActionDeleteRemote && !restored {
+					restored = true
+					_ = os.Rename(outside, filepath.Join(localDir, "dir"))
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.DeletedRemote) != 0 {
+		t.Fatalf("expected restored local file and parent folder not to be deleted remotely, got %v", res.DeletedRemote)
+	}
+	if string(rem.files["dir/file.txt"]) != "restore" {
+		t.Fatalf("remote dir/file.txt was deleted despite local file being restored!")
+	}
+	if _, ok := rem.folders["dir"]; !ok {
+		t.Fatal("remote parent folder dir was deleted despite child being restored!")
+	}
+}
+
+func TestRecreatedRemoteFolderNotDeletedByLocalFolderDeletion(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("proj", 0, 0)
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete the tracked empty folder locally AND recreate it remotely with new IDs.
+	if err := os.Remove(filepath.Join(localDir, "proj")); err != nil {
+		t.Fatal(err)
+	}
+	newETag := "etag-proj-v2"
+	zero := 0
+	var zero64 int64
+	rem.folders["proj"] = models.RemoteItem{
+		RelPath:             "proj",
+		ItemType:            models.ItemTypeFolder,
+		RemoteID:            "dir-proj-v2",
+		DrivewsID:           "FOLDER::proj-v2",
+		ETag:                &newETag,
+		DirectChildrenCount: &zero,
+		FileCount:           &zero,
+		AssetQuota:          &zero64,
+	}
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.DeletedRemote) != 0 {
+		t.Fatalf("newly recreated remote folder was deleted: %v", res.DeletedRemote)
+	}
+	if _, ok := rem.folders["proj"]; !ok {
+		t.Fatal("remote folder proj missing after sync")
+	}
+	if fi, err := os.Stat(filepath.Join(localDir, "proj")); err != nil || !fi.IsDir() {
+		t.Fatalf("expected recreated remote folder to be restored locally, fi=%v err=%v", fi, err)
+	}
+}
+
+func TestDownloadOverExistingFilePreservesPermissions(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+
+	scriptPath := filepath.Join(localDir, "tool.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho hi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scriptPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	rem := newFakeRemote()
+	rem.addFile("tool.sh", []byte("#!/bin/sh\necho hi\n"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictPreferRemote
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	fi, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o700 {
+		t.Fatalf("expected destination permissions 0700 to be preserved, got %04o", got)
+	}
+}
+
+func TestRemoteEditBeneathSkippedSymlinkDoesNotFailSync(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("note.txt", []byte("v1"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace tracked local file with a symlink and modify remote file.
+	extTarget := filepath.Join(tmp, "external-note.txt")
+	if err := os.Rename(filepath.Join(localDir, "note.txt"), extTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extTarget, filepath.Join(localDir, "note.txt")); err != nil {
+		t.Fatal(err)
+	}
+	rem.addFile("note.txt", []byte("v2-modified-remotely"))
+
+	for run := 1; run <= 2; run++ {
+		res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+		if err != nil {
+			t.Fatalf("run %d failed unexpectedly: %v", run, err)
+		}
+		if len(res.Errors) != 0 {
+			t.Fatalf("run %d reported symlink errors instead of skipping cleanly: %+v", run, res.Errors)
+		}
+		if len(res.Skipped) == 0 {
+			t.Fatalf("run %d expected skipped note for symlinked file", run)
+		}
+	}
+	// Baseline must be retained until the symlink is reconciled.
+	all, err := st.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all["note.txt"]; !ok {
+		t.Fatal("baseline record for note.txt was lost while symlinked")
+	}
+}
+
+func TestRootIdentityAbortRecordedAsErrorInSyncHistory(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("a.txt", []byte("aaa"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = os.Remove(filepath.Join(localDir, "a.txt"))
+	swapped := false
+	_, err = eng.RunSync(context.Background(), engine.SyncOptions{
+		Progress: &engine.SyncProgress{
+			OnActionStart: func(_, _ int, action models.SyncAction) {
+				if action.Kind == models.ActionDeleteRemote && !swapped {
+					swapped = true
+					_ = os.Rename(localDir, filepath.Join(tmp, "iCloud-real"))
+					_ = os.MkdirAll(localDir, 0o755)
+				}
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected root identity abort error")
+	}
+
+	lastRun, err := st.GetLastRun()
+	if err != nil || lastRun == nil {
+		t.Fatalf("failed to read last sync run: run=%v err=%v", lastRun, err)
+	}
+	if lastRun.Status != "error" {
+		t.Fatalf("expected aborted sync run to record status=error, got %q (message=%q)", lastRun.Status, lastRun.Message)
+	}
+	if lastRun.Errors == 0 {
+		t.Fatalf("expected aborted sync run to record errors >= 1, got %d", lastRun.Errors)
+	}
+	if !strings.Contains(lastRun.Message, "identity changed") {
+		t.Fatalf("expected aborted sync run message to explain root identity abort, got %q", lastRun.Message)
 	}
 }

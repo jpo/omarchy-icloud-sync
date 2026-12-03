@@ -225,3 +225,66 @@ func TestPlanSyncParentConflictSortsBeforeNestedChildMkdir(t *testing.T) {
 		t.Fatalf("expected child mkdir 'foo/sub' second, got %+v", actions)
 	}
 }
+
+func TestPlanSyncKeepBothFileReplacingFolderRestoresRemoteDescendants(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"doc":       {RelPath: "doc", ItemType: models.ItemTypeFolder, RemoteID: strPtr("d1"), RemoteDrivewsID: strPtr("FOLDER::d1")},
+		"doc/child": {RelPath: "doc/child", ItemType: models.ItemTypeFile, RemoteID: strPtr("f1"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(5), LocalSize: i64Ptr(5)},
+	}
+	local := map[string]models.LocalItem{
+		"doc": {RelPath: "doc", ItemType: models.ItemTypeFile, Size: 9, Mtime: 200},
+	}
+	remote := map[string]models.RemoteItem{
+		"doc":       {RelPath: "doc", ItemType: models.ItemTypeFolder, RemoteID: "d1", DrivewsID: "FOLDER::d1"},
+		"doc/child": {RelPath: "doc/child", ItemType: models.ItemTypeFile, RemoteID: "f1", ETag: strPtr("e1"), Size: 5, Mtime: 100},
+	}
+	actions := planner.PlanSync(base, local, remote, planner.Options{
+		ConflictPolicy: config.ConflictKeepBoth,
+		DeletePolicy:   config.DeleteHard,
+	})
+	if len(actions) != 2 {
+		t.Fatalf("expected 2 actions (conflict + download child), got %+v", actions)
+	}
+	if actions[0].RelPath != "doc" || actions[0].Kind != models.ActionConflictKeepBoth || actions[0].ItemType != models.ItemTypeFolder {
+		t.Fatalf("expected folder conflict for doc first, got %+v", actions[0])
+	}
+	if actions[1].RelPath != "doc/child" || actions[1].Kind != models.ActionDownload {
+		t.Fatalf("expected doc/child to be restored via download instead of deleted remotely, got %+v", actions[1])
+	}
+}
+
+func TestPlanSyncLocalFolderDeleteDoesNotDeleteRecreatedRemoteFolder(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"proj": {RelPath: "proj", ItemType: models.ItemTypeFolder, RemoteID: strPtr("old-doc-id"), RemoteDrivewsID: strPtr("FOLDER::old")},
+	}
+	local := map[string]models.LocalItem{}
+	remote := map[string]models.RemoteItem{
+		"proj": {RelPath: "proj", ItemType: models.ItemTypeFolder, RemoteID: "new-doc-id", DrivewsID: "FOLDER::new"},
+	}
+	actions := planner.PlanSync(base, local, remote, planner.Options{
+		DeletePolicy: config.DeleteHard,
+	})
+	if len(actions) != 1 || actions[0].Kind != models.ActionMkdirLocal || actions[0].RelPath != "proj" {
+		t.Fatalf("expected recreated remote folder to be preserved via mkdir_local, got %+v", actions)
+	}
+}
+
+func TestPlanSyncSkippedSymlinkSuppressesRemoteModifiedDownloadAndNewChild(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"note.txt": {RelPath: "note.txt", ItemType: models.ItemTypeFile, RemoteID: strPtr("f1"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(3)},
+	}
+	local := map[string]models.LocalItem{}
+	remote := map[string]models.RemoteItem{
+		"note.txt":     {RelPath: "note.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", ETag: strPtr("e2"), Size: 7},
+		"docs/new.txt": {RelPath: "docs/new.txt", ItemType: models.ItemTypeFile, RemoteID: "f2", ETag: strPtr("e3"), Size: 4},
+	}
+	actions := planner.PlanSync(base, local, remote, planner.Options{
+		SkippedSymlinks: map[string]struct{}{
+			"note.txt": {},
+			"docs":     {},
+		},
+	})
+	if len(actions) != 0 {
+		t.Fatalf("expected zero actions for remote edits/new files under skipped symlinks, got %+v", actions)
+	}
+}
