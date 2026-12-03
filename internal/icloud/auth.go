@@ -251,6 +251,9 @@ func (c *Client) AuthenticateCached(ctx context.Context) error {
 // AuthenticateWithPassword logs in using Apple SRP-6a + password.
 // If 2FA is required, this returns nil and Requires2FA() will be true.
 func (c *Client) AuthenticateWithPassword(ctx context.Context, password string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if password == "" {
 		return &models.AuthRequiredError{Msg: "Apple ID password cannot be empty"}
 	}
@@ -259,8 +262,14 @@ func (c *Client) AuthenticateWithPassword(ctx context.Context, password string) 
 		if err := c.validateToken(ctx); err == nil && c.IsTrustedSession() {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := c.authenticateWithToken(ctx, true); err == nil && c.IsTrustedSession() {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -343,11 +352,12 @@ func (c *Client) authenticateWithToken(ctx context.Context, requireTrust bool) e
 }
 
 func (c *Client) srpLogin(ctx context.Context, password string) error {
-	// Rotate session generation before starting a fresh password login so any stale daemon
-	// holding the previous session generation can never overwrite the new credentials.
-	if err := c.session.RotateGeneration(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Stage a new session generation in memory without clobbering disk until a real HTTP response arrives,
+	// so a canceled login preserves previous cached tokens while a successful login fences off stale daemons.
+	c.session.PrepareNewGeneration()
 	hdrs := c.authHeaders(nil)
 	// Step 1: authorize/signin (establishes initial IDMS session cookies)
 	authResp, err := c.session.Do(ctx, http.MethodGet, c.authEndpoint+"/authorize/signin", RequestOptions{

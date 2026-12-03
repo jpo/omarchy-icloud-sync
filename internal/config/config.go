@@ -119,13 +119,33 @@ func GetLockPath() string {
 	return filepath.Join(GetStateDir(), "sync.lock")
 }
 
-// EnsurePrivateDir creates a directory with 0700 permissions.
+// EnsurePrivateDir creates a directory with 0700 permissions and tightens its mode to 0700.
 func EnsurePrivateDir(path string) (string, error) {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		return "", err
 	}
 	_ = os.Chmod(path, 0o700)
 	return path, nil
+}
+
+// EnsureDirForPrivateFile ensures dir exists without altering permissions on an already-existing
+// custom parent directory. Newly created directories and appDefaultDir receive 0700 permissions.
+func EnsureDirForPrivateFile(dir, appDefaultDir string) error {
+	cleanDir := filepath.Clean(dir)
+	if appDefaultDir != "" && cleanDir == filepath.Clean(appDefaultDir) {
+		_, err := EnsurePrivateDir(cleanDir)
+		return err
+	}
+	if _, err := os.Stat(cleanDir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(cleanDir, 0o700); err != nil {
+			return err
+		}
+		_ = os.Chmod(cleanDir, 0o700)
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return nil
 }
 
 // SyncConfig holds user configuration for icloud-sync.
@@ -273,7 +293,7 @@ func Save(cfg SyncConfig, path string) (string, error) {
 		path = GetConfigPath()
 	}
 	dir := filepath.Dir(path)
-	if _, err := EnsurePrivateDir(dir); err != nil {
+	if err := EnsureDirForPrivateFile(dir, GetConfigDir()); err != nil {
 		return "", err
 	}
 	var buf bytes.Buffer

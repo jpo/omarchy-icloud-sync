@@ -3,12 +3,14 @@ package icloud
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jpo/icloud-sync/internal/engine"
@@ -284,15 +286,13 @@ func TestPlainLoginGenerationRotationBlocksStaleDaemon(t *testing.T) {
 	r1, _ := sOld.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-old", RequestOptions{})
 	_ = r1.Body.Close()
 
-	// Plain login (WITHOUT ClearSessionCache) loads existing session, then srpLogin calls RotateGeneration().
+	// Plain login (WITHOUT ClearSessionCache) loads existing session, then srpLogin calls PrepareNewGeneration().
 	sNew, err := NewSession("user@icloud.com", sessDir, srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	AllowTestHTTPForSession(sNew)
-	if err := sNew.RotateGeneration(); err != nil {
-		t.Fatal(err)
-	}
+	sNew.PrepareNewGeneration()
 	r2, _ := sNew.Do(context.Background(), http.MethodGet, srv.URL+"?tok=tok-new", RequestOptions{})
 	_ = r2.Body.Close()
 
@@ -307,4 +307,226 @@ func TestPlainLoginGenerationRotationBlocksStaleDaemon(t *testing.T) {
 	if got := sCheck.GetData("session_token"); got != "tok-new" {
 		t.Fatalf("stale daemon overwrote plain login session: got %q, want tok-new", got)
 	}
+}
+
+func TestCanceledPlainLoginPreservesPreviousCachedToken(t *testing.T) {
+	sessDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Apple-Session-Token", "tok-existing")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Seed an existing cached session on disk.
+	sSeed, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	AllowTestHTTPForSession(sSeed)
+	r, err := sSeed.Do(context.Background(), http.MethodGet, srv.URL, RequestOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Body.Close()
+
+	// Plain login with an already-canceled context MUST NOT clear tok-existing from disk.
+	client, err := NewClient("user@icloud.com", sessDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := client.AuthenticateWithPassword(canceledCtx, "secret"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	sCheck, err := NewSession("user@icloud.com", sessDir, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sCheck.GetData("session_token"); got != "tok-existing" {
+		t.Fatalf("canceled plain login cleared previous cached token: got %q, want tok-existing", got)
+	}
+}
+
+func TestShortDownloadIsRejected(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{
+							"drivewsid": "FILE::com.apple.CloudDocs::f1",
+							"docwsid":   "f1",
+							"name":      "full",
+							"extension": "bin",
+							"type":      "FILE",
+							"size":      100,
+							"zone":      "com.apple.CloudDocs",
+						},
+					},
+				},
+			})
+		case "/ws/com.apple.CloudDocs/download/by_id":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data_token": map[string]any{"url": srv.URL + "/blob"},
+			})
+		case "/blob":
+			// Only 5 bytes returned for a 100-byte remote file!
+			_, _ = w.Write([]byte("short"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	dest := filepath.Join(t.TempDir(), "full.bin")
+	if err := adapter.DownloadFile(context.Background(), models.RemoteItem{RelPath: "full.bin", ItemType: models.ItemTypeFile}, dest); err == nil {
+		t.Fatal("expected error when download returned 5 bytes for 100-byte remote file")
+	}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Fatalf("short download should not have been published to %s", dest)
+	}
+}
+
+func TestMissingItemTypeFailsListingInsteadOfOmitting(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+				"type":      "FOLDER",
+				"items": []map[string]any{
+					{"drivewsid": "FILE::com.apple.CloudDocs::1", "name": "incomplete.txt"}, // missing "type"!
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	if _, err := adapter.ListRootEntries(context.Background(), ignore.New(nil, nil)); err == nil {
+		t.Fatal("expected error for item with missing type in ListRootEntries")
+	}
+	if _, err := adapter.ListTree(context.Background(), ignore.New(nil, nil), engine.ListTreeOptions{}); err == nil {
+		t.Fatal("expected error for item with missing type in ListTree")
+	}
+}
+
+func TestUploadVerificationRejectsUnrelatedSameNameDocID(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/retrieveItemDetailsInFolders":
+			// First call (pre-upload check) returns empty; post-upload listing returns an UNRELATED docwsid!
+			if r.Header.Get("X-Test") == "" {
+				// Return unrelated item after upload has run
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{
+							"drivewsid": "FILE::com.apple.CloudDocs::doc-unrelated",
+							"docwsid":   "doc-unrelated",
+							"name":      "note",
+							"extension": "txt",
+							"type":      "FILE",
+							"etag":      "e-other",
+							"size":      5,
+							"zone":      "com.apple.CloudDocs",
+						},
+					},
+				},
+			})
+		case "/moveItemsToTrash":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{"drivewsid": "FILE::com.apple.CloudDocs::doc-unrelated", "etag": "e-trashed", "status": "OK"}},
+			})
+		case "/ws/com.apple.CloudDocs/upload/web":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"document_id": "doc-committed", "url": srv.URL + "/upload-content"},
+			})
+		case "/upload-content":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"singleFile": map[string]any{
+					"fileChecksum": "sig", "wrappingKey": "wk", "referenceChecksum": "ref", "size": 5, "receipt": "rcpt",
+				},
+			})
+		case "/ws/com.apple.CloudDocs/update/documents":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "OK"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	cookieSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "X-APPLE-WEBAUTH-VALIDATE", Value: "t=tok:end", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cookieSrv.Close()
+	if r, err := adapter.Client.Session().Do(context.Background(), http.MethodGet, cookieSrv.URL, RequestOptions{}); err == nil {
+		_ = r.Body.Close()
+	}
+
+	localFile := filepath.Join(t.TempDir(), "note.txt")
+	_ = os.WriteFile(localFile, []byte("hello"), 0o644)
+	eOther := "e-other"
+	_, err := adapter.UploadFile(context.Background(), "note.txt", localFile, &models.RemoteItem{
+		RelPath:   "note.txt",
+		ItemType:  models.ItemTypeFile,
+		DrivewsID: "FILE::com.apple.CloudDocs::doc-unrelated",
+		ETag:      &eOther,
+	})
+	if !errors.Is(err, models.ErrRemoteChanged) {
+		t.Fatalf("expected ErrRemoteChanged when post-upload folder listing returned unrelated docID, got %v", err)
+	}
+}
+
+func TestConcurrentFolderRefreshesDoNotRace(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+				"type":      "FOLDER",
+				"items": []map[string]any{
+					{"drivewsid": "FILE::com.apple.CloudDocs::f1", "name": "a", "extension": "txt", "type": "FILE"},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	root, err := adapter.getRoot(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, err := adapter.getNodeChildren(context.Background(), root, true); err != nil {
+					t.Errorf("getNodeChildren failed: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

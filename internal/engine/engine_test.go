@@ -1210,3 +1210,136 @@ func TestCancelInsideOnActionStartPreventsLocalDelete(t *testing.T) {
 		t.Fatalf("local file was deleted even though ctx was canceled in OnActionStart: %v", statErr)
 	}
 }
+
+func TestLegacyBaselineRefusesDifferentAccountWithSharedDocumentsName(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(filepath.Join(localDir, "Documents"), 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "Documents", "original.txt"), []byte("keep-me"), 0o644)
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldDocsID := "account-A-docs-id"
+	oldDocsWsid := "FOLDER::com.apple.CloudDocs::account-A-docs"
+	oldFileID := "account-A-file-id"
+	if err := st.Upsert(state.SyncRecord{RelPath: "Documents", ItemType: models.ItemTypeFolder, RemoteID: &oldDocsID, RemoteDrivewsID: &oldDocsWsid}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(state.SyncRecord{RelPath: "Documents/original.txt", ItemType: models.ItemTypeFile, RemoteID: &oldFileID}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetMeta("sync_local_dir", localDir)
+
+	// Different Apple account ALSO has a "Documents" folder, but with different remote IDs!
+	otherRem := newFakeRemote()
+	otherRem.addFolder("Documents", 0, 0) // fakeRemote generates "folder-Documents" / "FOLDER::com.apple.CloudDocs::Documents" (differs from account-A)
+
+	cfg := config.DefaultConfig()
+	cfg.AppleID = "other-account@icloud.com"
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, otherRem)
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected error refusing to bind legacy DB to different account sharing folder name 'Documents'")
+	}
+	data, err := os.ReadFile(filepath.Join(localDir, "Documents", "original.txt"))
+	if err != nil || string(data) != "keep-me" {
+		t.Fatalf("local file deleted after false Documents folder match! err=%v data=%q", err, data)
+	}
+}
+
+type sameSizeEditDuringDownloadRemote struct {
+	*fakeRemote
+	targetPath string
+	editedBody []byte
+}
+
+func (r *sameSizeEditDuringDownloadRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if err := r.fakeRemote.DownloadFile(ctx, remote, destPath); err != nil {
+		return err
+	}
+	if remote.RelPath == "same.txt" {
+		// Perform a same-size edit with preserved mtime WHILE download is in flight!
+		st, err := os.Stat(r.targetPath)
+		if err == nil {
+			origTime := st.ModTime()
+			_ = os.WriteFile(r.targetPath, r.editedBody, 0o644)
+			_ = os.Chtimes(r.targetPath, origTime, origTime)
+		}
+	}
+	return nil
+}
+
+func TestDownloadPreservesSameSizePreservedMtimeEditDuringTransfer(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("same.txt", []byte("AAAAA"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, baseRem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remote updates same.txt; during download, user makes a same-size preserved-mtime local edit!
+	baseRem.addFile("same.txt", []byte("REMOTE-NEW"))
+	rem := &sameSizeEditDuringDownloadRemote{
+		fakeRemote: baseRem,
+		targetPath: filepath.Join(localDir, "same.txt"),
+		editedBody: []byte("BBBBB"), // exact same 5-byte length as "AAAAA"!
+	}
+	eng2 := engine.New(cfg, st, rem)
+	res, err := eng2.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Conflicts) != 1 || res.Conflicts[0].OriginalPath != "same.txt" {
+		t.Fatalf("expected conflict preserving same-size edit made during download, got res=%+v", res)
+	}
+	gotLocalCopy, _ := os.ReadFile(filepath.Join(localDir, filepath.FromSlash(res.Conflicts[0].ConflictCopy)))
+	if string(gotLocalCopy) != "BBBBB" {
+		t.Fatalf("conflict copy content = %q, want BBBBB", gotLocalCopy)
+	}
+}
+
+func TestMoveToLocalTrashHandles250ByteFilenameWithoutHanging(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg"))
+	localDir := filepath.Join(tmp, "iCloud")
+	_ = os.MkdirAll(localDir, 0o755)
+
+	// 250-byte basename exceeds 255-byte NAME_MAX once ".trashinfo" (10 bytes) is appended!
+	longName := strings.Repeat("a", 246) + ".txt"
+	src := filepath.Join(localDir, longName)
+	if err := os.WriteFile(src, []byte("long-file-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dest, err := engine.MoveToLocalTrash(src, localDir)
+	if err != nil {
+		t.Fatalf("MoveToLocalTrash failed on 250-byte filename: %v", err)
+	}
+	data, err := os.ReadFile(dest)
+	if err != nil || string(data) != "long-file-data" {
+		t.Fatalf("trashed file unreadable or corrupted: err=%v data=%q", err, data)
+	}
+	infoPath := filepath.Join(tmp, "xdg", "Trash", "info", filepath.Base(dest)+".trashinfo")
+	if _, err := os.Stat(infoPath); err != nil {
+		t.Fatalf("expected .trashinfo to exist at %s: %v", infoPath, err)
+	}
+}

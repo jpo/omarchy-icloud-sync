@@ -351,7 +351,7 @@ func isRetryableError(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
@@ -540,19 +540,10 @@ func (a *DriveAdapter) getNodeChildren(ctx context.Context, node *DriveNode, for
 		if err != nil {
 			return nil, err
 		}
-		merged := make(map[string]any, len(node.Data)+len(fresh))
-		for k, v := range node.Data {
-			if k != "items" {
-				merged[k] = v
-			}
-		}
-		for k, v := range fresh {
-			merged[k] = v
-		}
-		node.Data = merged
-		rawItems, hasItems = node.Data["items"].([]any)
+		// Never mutate cached DriveNode.Data in place (avoids data races on concurrent refreshes).
+		rawItems, hasItems = fresh["items"].([]any)
 		if !hasItems {
-			return nil, fmt.Errorf("no items in folder %s (status=%v)", node.Name(), node.Data["status"])
+			return nil, fmt.Errorf("no items in folder %s (status=%v)", node.Name(), fresh["status"])
 		}
 	}
 	out := make([]*DriveNode, 0, len(rawItems))
@@ -631,6 +622,9 @@ func (a *DriveAdapter) ListDir(ctx context.Context, relPath string) ([]models.Re
 		if child.Type() == "trash" {
 			continue
 		}
+		if child.Type() == "unknown" {
+			return nil, fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
+		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
 			slog.Warn("skipping remote item with unsafe name", "name", name)
@@ -664,8 +658,11 @@ func (a *DriveAdapter) ListRootEntries(ctx context.Context, pathFilter *ignore.P
 	}
 	out := make(map[string]models.RemoteItem, len(children))
 	for _, child := range children {
-		if child.Type() == "trash" || child.Type() == "unknown" {
+		if child.Type() == "trash" {
 			continue
+		}
+		if child.Type() == "unknown" {
+			return nil, fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
 		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
@@ -702,8 +699,11 @@ func (a *DriveAdapter) ListDirectChildren(ctx context.Context, relPath string, p
 	}
 	out := make(map[string]models.RemoteItem, len(children))
 	for _, child := range children {
-		if child.Type() == "trash" || child.Type() == "unknown" {
+		if child.Type() == "trash" {
 			continue
+		}
+		if child.Type() == "unknown" {
+			return nil, fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
 		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
@@ -909,8 +909,11 @@ func (a *DriveAdapter) ingestRawChildren(
 			return fmt.Errorf("malformed remote folder listing for %s: item[%d] is not an object", folderName, i)
 		}
 		child := &DriveNode{Data: m}
-		if child.Type() == "trash" || child.Type() == "unknown" {
+		if child.Type() == "trash" {
 			continue
+		}
+		if child.Type() == "unknown" {
+			return fmt.Errorf("incomplete remote item metadata (missing type) for %q", child.Name())
 		}
 		name := child.Name()
 		if !isSafePathSegment(name) {
@@ -1178,7 +1181,10 @@ func (a *DriveAdapter) bfsScan(
 			for k, v := range entry.data {
 				merged[k] = v
 			}
-			entry.node.Data = merged
+			updatedNode := &DriveNode{Data: merged}
+			if entry.prefix != "" {
+				a.setCachedNode(entry.prefix, updatedNode)
+			}
 			if err := a.ingestRawChildren(entry.prefix, rawItems, pathFilter, items, &pending, seen, opts.FolderCache, baselineChildren, useFastCache); err != nil {
 				for inFlight > 0 {
 					<-resultsCh
@@ -1230,7 +1236,7 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 	// If Apple omitted "size" on a metadata-only sentinel file (e.g. .localized / .WorkflowHiddenFile),
 	// try download/by_id once before retrying; a 400/500 with missing size means no asset blob exists (0 bytes).
 	if sz == nil {
-		dlURL, err := a.getDownloadURL(ctx, node)
+		dlURL, _, err := a.getDownloadURL(ctx, node)
 		if err != nil {
 			var apiErr *APIError
 			if errors.As(err, &apiErr) && (apiErr.StatusCode == 400 || apiErr.StatusCode == 500) {
@@ -1247,7 +1253,7 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 			return err
 		}
 		_, err = withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
-			return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath)
+			return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath, nil)
 		})
 		if err != nil {
 			_ = os.Remove(tmpPath)
@@ -1261,11 +1267,15 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 	}
 
 	_, err := withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
-		dlURL, err := a.getDownloadURL(ctx, node)
+		dlURL, isPackage, err := a.getDownloadURL(ctx, node)
 		if err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath)
+		var expectedSize *int64
+		if !isPackage {
+			expectedSize = sz
+		}
+		return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath, expectedSize)
 	})
 	if err != nil {
 		_ = os.Remove(tmpPath)
@@ -1278,7 +1288,7 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 	return nil
 }
 
-func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath string) error {
+func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath string, expectedSize *int64) error {
 	resp, err := a.Client.Session().DoStream(ctx, http.MethodGet, dlURL, RequestOptions{
 		Params:         a.Client.ParamsCopy(),
 		AllowRedirects: true,
@@ -1303,12 +1313,23 @@ func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath strin
 	written, err := io.Copy(out, src)
 	if err != nil {
 		_ = out.Close()
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	if hasLimit && written > limit {
 		_ = out.Close()
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("remote download exceeded max_file_size_mb limit (%d bytes)", limit)
+	}
+	if resp.ContentLength >= 0 && written != resp.ContentLength {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("short download (%d of %d Content-Length bytes): %w", written, resp.ContentLength, io.ErrUnexpectedEOF)
+	}
+	if expectedSize != nil && *expectedSize > 0 && written != *expectedSize {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("short download (%d of %d expected remote bytes): %w", written, *expectedSize, io.ErrUnexpectedEOF)
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
@@ -1317,7 +1338,7 @@ func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath strin
 	return out.Close()
 }
 
-func (a *DriveAdapter) getDownloadURL(ctx context.Context, node *DriveNode) (string, error) {
+func (a *DriveAdapter) getDownloadURL(ctx context.Context, node *DriveNode) (string, bool, error) {
 	params := a.Client.ParamsCopy()
 	params["document_id"] = node.DocwsID()
 	endpoint := fmt.Sprintf("%s/ws/%s/download/by_id", a.documentRoot, url.PathEscape(node.Zone()))
@@ -1330,36 +1351,38 @@ func (a *DriveAdapter) getDownloadURL(ctx context.Context, node *DriveNode) (str
 		Timeout:        defaultRequestTimeout,
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer resp.Body.Close()
 	body, err := readBoundedBody(resp.Body, maxMetaResponseBytes)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
+		return "", false, &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
 	var parsed struct {
 		DataToken    *struct{ URL string `json:"url"` } `json:"data_token"`
 		PackageToken *struct{ URL string `json:"url"` } `json:"package_token"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", err
+		return "", false, err
 	}
 	dlURL := ""
+	isPackage := false
 	if parsed.DataToken != nil && parsed.DataToken.URL != "" {
 		dlURL = parsed.DataToken.URL
 	} else if parsed.PackageToken != nil && parsed.PackageToken.URL != "" {
 		dlURL = parsed.PackageToken.URL
+		isPackage = true
 	}
 	if dlURL == "" {
-		return "", fmt.Errorf("download response missing data_token and package_token")
+		return "", false, fmt.Errorf("download response missing data_token and package_token")
 	}
 	if err := a.validateTransferURL(dlURL); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return dlURL, nil
+	return dlURL, isPackage, nil
 }
 
 // Mkdir ensures remote folder relPath exists (creating parents if needed).
@@ -1575,33 +1598,54 @@ func (a *DriveAdapter) UploadFile(ctx context.Context, relPath, localPath string
 		st = st2
 	}
 
-	_, err = withRetry(ctx, 4, 2*time.Second, func() (struct{}, error) {
-		return struct{}{}, a.sendFile(ctx, parentNode.DocwsID(), parentNode.Zone(), localPath, filename, st)
+	committedDocID, err := withRetry(ctx, 4, 2*time.Second, func() (string, error) {
+		return a.sendFile(ctx, parentNode.DocwsID(), parentNode.Zone(), localPath, filename, st)
 	})
 	if err != nil {
 		recoverPrevious()
 		return models.RemoteItem{}, err
 	}
 
-	uploadedNode, _ := a.findChild(ctx, parentNode, filename, true)
-	if uploadedNode == nil {
+	matchesCommitted := func(n *DriveNode) bool {
+		if n == nil {
+			return false
+		}
+		if committedDocID == "" {
+			return true
+		}
+		return n.DocwsID() == committedDocID || strings.HasSuffix(n.DrivewsID(), "::"+committedDocID)
+	}
+
+	uploadedNode, findErr := a.findChild(ctx, parentNode, filename, true)
+	if findErr != nil {
+		return models.RemoteItem{}, fmt.Errorf("upload committed for %q but post-upload folder lookup failed: %w", norm, findErr)
+	}
+	if !matchesCommitted(uploadedNode) {
 		select {
 		case <-ctx.Done():
+			return models.RemoteItem{}, ctx.Err()
 		case <-time.After(1500 * time.Millisecond):
 		}
-		uploadedNode, _ = a.findChild(ctx, parentNode, filename, true)
+		uploadedNode, findErr = a.findChild(ctx, parentNode, filename, true)
+		if findErr != nil {
+			return models.RemoteItem{}, fmt.Errorf("upload committed for %q but post-upload folder lookup failed: %w", norm, findErr)
+		}
 	}
 	if uploadedNode == nil {
 		return models.RemoteItem{}, fmt.Errorf("upload committed for %q but replacement file could not be verified in remote folder", norm)
+	}
+	if !matchesCommitted(uploadedNode) {
+		return models.RemoteItem{}, fmt.Errorf("%w: upload committed docID %q for %q, but remote folder returned unrelated item (docwsid=%q, drivewsid=%q)",
+			models.ErrRemoteChanged, committedDocID, norm, uploadedNode.DocwsID(), uploadedNode.DrivewsID())
 	}
 	a.setCachedNode(norm, uploadedNode)
 	return nodeToRemoteItem(norm, uploadedNode), nil
 }
 
-func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPath, filename string, st os.FileInfo) error {
+func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPath, filename string, st os.FileInfo) (string, error) {
 	token, err := a.getTokenFromCookie()
 	if err != nil {
-		return err
+		return "", err
 	}
 	uploadParams := a.Client.ParamsCopy()
 	uploadParams["token"] = token
@@ -1626,27 +1670,27 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 		Timeout:        defaultRequestTimeout,
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	body, err := readBoundedBody(resp.Body, maxMetaResponseBytes)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
+		return "", &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
 	var uploadEntries []struct {
 		DocumentID string `json:"document_id"`
 		URL        string `json:"url"`
 	}
 	if err := json.Unmarshal(body, &uploadEntries); err != nil || len(uploadEntries) == 0 {
-		return fmt.Errorf("unexpected upload/web response: %s", parseErrorReason(body, "invalid JSON payload"))
+		return "", fmt.Errorf("unexpected upload/web response: %s", parseErrorReason(body, "invalid JSON payload"))
 	}
 	docID := uploadEntries[0].DocumentID
 	contentURL := uploadEntries[0].URL
 	if err := a.validateTransferURL(contentURL); err != nil {
-		return err
+		return "", err
 	}
 
 	// Step 2: Stream file contents via multipart POST to contentURL
@@ -1702,18 +1746,18 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 	})
 	writeErr := <-errCh
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer upResp.Body.Close()
 	upBody, err := readBoundedBody(upResp.Body, maxMetaResponseBytes)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if writeErr != nil {
-		return writeErr
+		return "", writeErr
 	}
 	if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
-		return &APIError{StatusCode: upResp.StatusCode, Reason: parseErrorReason(upBody, upResp.Status), Body: upBody}
+		return "", &APIError{StatusCode: upResp.StatusCode, Reason: parseErrorReason(upBody, upResp.Status), Body: upBody}
 	}
 
 	var singleResp struct {
@@ -1726,7 +1770,7 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 		} `json:"singleFile"`
 	}
 	if err := json.Unmarshal(upBody, &singleResp); err != nil {
-		return fmt.Errorf("failed to parse content upload response: %w", err)
+		return "", fmt.Errorf("failed to parse content upload response: %w", err)
 	}
 
 	// Step 3: Commit document metadata via update/documents
@@ -1766,20 +1810,20 @@ func (a *DriveAdapter) sendFile(ctx context.Context, folderDocID, zone, localPat
 		Timeout:        defaultRequestTimeout,
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer updResp.Body.Close()
 	updBody, err := readBoundedBody(updResp.Body, maxMetaResponseBytes)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if updResp.StatusCode < 200 || updResp.StatusCode >= 300 {
-		return &APIError{StatusCode: updResp.StatusCode, Reason: parseErrorReason(updBody, updResp.Status), Body: updBody}
+		return "", &APIError{StatusCode: updResp.StatusCode, Reason: parseErrorReason(updBody, updResp.Status), Body: updBody}
 	}
 	if apiErr := checkJSONPayloadError(updResp.StatusCode, updBody); apiErr != nil {
-		return apiErr
+		return "", apiErr
 	}
-	return nil
+	return docID, nil
 }
 
 // checkJSONPayloadError detects structured Apple error objects returned inside HTTP 200 JSON responses.
@@ -1879,10 +1923,16 @@ func (a *DriveAdapter) Delete(ctx context.Context, remote models.RemoteItem, use
 		if nonTrashChildren > 0 {
 			return "", fmt.Errorf("%w: %s still has %d remote child item(s)", models.ErrRemoteFolderNotEmpty, remote.RelPath, nonTrashChildren)
 		}
-		for k, v := range fresh {
-			node.Data[k] = v
+		merged := make(map[string]any, len(node.Data)+len(fresh))
+		for k, v := range node.Data {
+			merged[k] = v
 		}
-		if et := node.ETag(); et != nil {
+		for k, v := range fresh {
+			merged[k] = v
+		}
+		freshNode := &DriveNode{Data: merged}
+		a.setCachedNode(remote.RelPath, freshNode)
+		if et := freshNode.ETag(); et != nil {
 			return *et, nil
 		}
 		return "", nil

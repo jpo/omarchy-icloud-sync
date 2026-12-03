@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -432,8 +433,41 @@ func copyDir(src, dst string) error {
 	})
 }
 
+// truncateTrashName trims a basename (preserving extension when short) so candidate + suffix
+// never exceeds Linux NAME_MAX (255 bytes) and never hangs MoveToLocalTrash on ENAMETOOLONG.
+func truncateTrashName(baseName string, isFile bool, maxBytes int) string {
+	if len(baseName) <= maxBytes {
+		return baseName
+	}
+	trimUTF8 := func(s string, limit int) string {
+		if limit <= 0 {
+			return ""
+		}
+		if len(s) <= limit {
+			return s
+		}
+		n := 0
+		for _, r := range s {
+			rl := utf8.RuneLen(r)
+			if n+rl > limit {
+				break
+			}
+			n += rl
+		}
+		return s[:n]
+	}
+	if isFile {
+		stem, ext := splitStemExt(baseName)
+		if ext != "" && len(ext) <= 32 && maxBytes > len(ext)+8 {
+			return trimUTF8(stem, maxBytes-len(ext)) + ext
+		}
+	}
+	return trimUTF8(baseName, maxBytes)
+}
+
 // MoveToLocalTrash moves a local file or directory to FreeDesktop Trash (or local fallback trash).
 func MoveToLocalTrash(path, localDir string) (string, error) {
+	const maxTrashCollisionAttempts = 1000
 	xdgData := os.Getenv("XDG_DATA_HOME")
 	if xdgData == "" {
 		home, _ := os.UserHomeDir()
@@ -446,13 +480,18 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 		if err2 := os.MkdirAll(trashInfo, 0o755); err2 == nil {
 			info, statErr := os.Lstat(path)
 			isFile := statErr == nil && !info.IsDir()
-			baseName := filepath.Base(path)
+			// Leave room for ".<counter>" + ".trashinfo" well under 255-byte NAME_MAX.
+			baseName := truncateTrashName(filepath.Base(path), isFile, 200)
 			candidate := baseName
-			counter := 1
-			for {
+			foundSlot := false
+			for counter := 1; counter <= maxTrashCollisionAttempts; counter++ {
 				_, e1 := os.Lstat(filepath.Join(trashFiles, candidate))
 				_, e2 := os.Lstat(filepath.Join(trashInfo, candidate+".trashinfo"))
 				if errors.Is(e1, os.ErrNotExist) && errors.Is(e2, os.ErrNotExist) {
+					foundSlot = true
+					break
+				}
+				if (e1 != nil && !errors.Is(e1, os.ErrNotExist)) || (e2 != nil && !errors.Is(e2, os.ErrNotExist)) {
 					break
 				}
 				if isFile {
@@ -461,18 +500,19 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 				} else {
 					candidate = fmt.Sprintf("%s.%d", baseName, counter)
 				}
-				counter++
 			}
-			dest := filepath.Join(trashFiles, candidate)
-			infoPath := filepath.Join(trashInfo, candidate+".trashinfo")
-			absPath, _ := filepath.Abs(path)
-			deletionDate := time.Now().Format("2006-01-02T15:04:05")
-			infoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodeTrashPath(absPath), deletionDate)
-			if err3 := os.WriteFile(infoPath, []byte(infoContent), 0o600); err3 == nil {
-				if err4 := movePath(path, dest); err4 == nil {
-					return dest, nil
+			if foundSlot {
+				dest := filepath.Join(trashFiles, candidate)
+				infoPath := filepath.Join(trashInfo, candidate+".trashinfo")
+				absPath, _ := filepath.Abs(path)
+				deletionDate := time.Now().Format("2006-01-02T15:04:05")
+				infoContent := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodeTrashPath(absPath), deletionDate)
+				if err3 := os.WriteFile(infoPath, []byte(infoContent), 0o600); err3 == nil {
+					if err4 := movePath(path, dest); err4 == nil {
+						return dest, nil
+					}
+					_ = os.Remove(infoPath)
 				}
-				_ = os.Remove(infoPath)
 			}
 		}
 	}
@@ -484,15 +524,19 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 	}
 	info, statErr := os.Lstat(path)
 	isFile := statErr == nil && !info.IsDir()
-	baseName := filepath.Base(path)
+	baseName := truncateTrashName(filepath.Base(path), isFile, 200)
 	candidate := baseName
-	for counter := 1; ; counter++ {
+	for counter := 1; counter <= maxTrashCollisionAttempts; counter++ {
 		dest := filepath.Join(fallbackDir, candidate)
-		if _, err := os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
+		_, lerr := os.Lstat(dest)
+		if errors.Is(lerr, os.ErrNotExist) {
 			if err := movePath(path, dest); err != nil {
 				return "", err
 			}
 			return dest, nil
+		}
+		if lerr != nil {
+			return "", lerr
 		}
 		if isFile {
 			stem, ext := splitStemExt(baseName)
@@ -501,6 +545,11 @@ func MoveToLocalTrash(path, localDir string) (string, error) {
 			candidate = fmt.Sprintf("%s.%d", baseName, counter)
 		}
 	}
+	dest := filepath.Join(fallbackDir, truncateTrashName(baseName, isFile, 160)+"-"+uuid.New().String())
+	if err := movePath(path, dest); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 // MakeConflictPath generates a unique non-colliding conflict copy path beside localPath.
@@ -722,19 +771,15 @@ func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.Sync
 	}
 	knownRemoteIDs := make(map[string]struct{}, len(baseline))
 	knownDrivewsIDs := make(map[string]struct{}, len(baseline))
-	knownTopNames := make(map[string]struct{}, len(baseline))
-	for rel, rec := range baseline {
+	for _, rec := range baseline {
 		if rec.RemoteID != nil && *rec.RemoteID != "" {
 			knownRemoteIDs[*rec.RemoteID] = struct{}{}
 		}
 		if rec.RemoteDrivewsID != nil && *rec.RemoteDrivewsID != "" {
 			knownDrivewsIDs[*rec.RemoteDrivewsID] = struct{}{}
 		}
-		top := strings.SplitN(strings.Trim(rel, "/"), "/", 2)[0]
-		if top != "" {
-			knownTopNames[top] = struct{}{}
-		}
 	}
+	hasBaselineIDs := len(knownRemoteIDs) > 0 || len(knownDrivewsIDs) > 0
 	matched := false
 	for rel, rem := range remoteItems {
 		if rem.RemoteID != "" {
@@ -749,14 +794,13 @@ func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.Sync
 				break
 			}
 		}
-		if _, ok := baseline[rel]; ok {
-			matched = true
-			break
-		}
-		top := strings.SplitN(strings.Trim(rel, "/"), "/", 2)[0]
-		if _, ok := knownTopNames[top]; ok {
-			matched = true
-			break
+		// Never match by shared folder name (e.g., "Documents") when the baseline has remote IDs,
+		// because every Apple account has a "Documents" folder with different account-specific IDs.
+		if !hasBaselineIDs {
+			if _, ok := baseline[rel]; ok {
+				matched = true
+				break
+			}
 		}
 	}
 	if !matched {
@@ -1347,7 +1391,7 @@ func (e *Engine) executePlan(
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			outcome, err := e.runTransferIO(ctx, action, localDir, maxBytes)
+			outcome, err := e.runTransferIO(ctx, action, baseline, localDir, maxBytes)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return err
@@ -1378,7 +1422,7 @@ func (e *Engine) executePlan(
 					if ctx.Err() != nil {
 						continue
 					}
-					out, err := e.runTransferIO(ctx, act, localDir, maxBytes)
+					out, err := e.runTransferIO(ctx, act, baseline, localDir, maxBytes)
 					results <- jobResult{action: act, outcome: out, err: err}
 				}
 			}()
@@ -1495,8 +1539,8 @@ func (e *Engine) executePlan(
 }
 
 // commitDownloadedFile atomically places a downloaded temp file at localPath while preserving
-// any local file created or modified while the download was in flight.
-func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expectedLocal *models.LocalItem) (*models.ConflictRecord, error) {
+// any local file created or modified (including same-size, preserved-mtime edits) while the download was in flight.
+func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expectedLocal *models.LocalItem, expectedSHA string) (*models.ConflictRecord, error) {
 	preserveExisting := func() (*models.ConflictRecord, error) {
 		conflictPath := MakeConflictPath(localPath)
 		if err := movePath(localPath, conflictPath); err != nil {
@@ -1564,7 +1608,17 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 			}
 		} else {
 			curMtime := float64(info.ModTime().UnixNano()) / 1e9
-			if info.Size() != expectedLocal.Size || math.Abs(curMtime-expectedLocal.Mtime) > planner.LocalMtimeToleranceSeconds {
+			changed := info.Size() != expectedLocal.Size || math.Abs(curMtime-expectedLocal.Mtime) > planner.LocalMtimeToleranceSeconds
+			if !changed && expectedSHA != "" {
+				curSHA, shaErr := ComputeSHA256(localPath)
+				if shaErr != nil {
+					return nil, fmt.Errorf("cannot verify local file checksum before overwriting %q: %w", relPath, shaErr)
+				}
+				if curSHA != expectedSHA {
+					changed = true
+				}
+			}
+			if changed {
 				var perr error
 				conflictRec, perr = preserveExisting()
 				if perr != nil {
@@ -1582,6 +1636,7 @@ func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expected
 func (e *Engine) runTransferIO(
 	ctx context.Context,
 	action models.SyncAction,
+	baseline map[string]state.SyncRecord,
 	localDir string,
 	maxBytes *int64,
 ) (transferOutcome, error) {
@@ -1616,6 +1671,21 @@ func (e *Engine) runTransferIO(
 				return transferOutcome{}, err
 			}
 		}
+		// Capture expected local SHA-256 before downloading so even a same-size, preserved-mtime
+		// edit made between scan and commit (or during transfer) is preserved as a conflict copy.
+		expectedSHA := ""
+		if action.LocalItem != nil {
+			if e.Config.ConflictPolicy != config.ConflictPreferRemote {
+				if baseRec, ok := baseline[relPath]; ok && baseRec.LocalSHA256 != nil && *baseRec.LocalSHA256 != "" {
+					expectedSHA = *baseRec.LocalSHA256
+				}
+			}
+			if expectedSHA == "" {
+				if preSHA, shaErr := ComputeSHA256(localPath); shaErr == nil {
+					expectedSHA = preSHA
+				}
+			}
+		}
 		tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
 		dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
 		if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
@@ -1628,7 +1698,7 @@ func (e *Engine) runTransferIO(
 		}
 		// Re-check destination AFTER transfer completes using atomic no-clobber placement so a
 		// file created or edited locally during download is preserved as a conflict copy.
-		conflictRec, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, action.LocalItem)
+		conflictRec, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, action.LocalItem, expectedSHA)
 		if err != nil {
 			_ = os.Remove(tmpPath)
 			return transferOutcome{}, err
@@ -1730,7 +1800,7 @@ func (e *Engine) runTransferIO(
 				mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
 				_ = os.Chtimes(tmpPath, mt, mt)
 			}
-			if _, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, nil); err != nil {
+			if _, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, nil, ""); err != nil {
 				_ = os.Remove(tmpPath)
 				return transferOutcome{}, err
 			}
@@ -1934,7 +2004,7 @@ func (e *Engine) executeAction(
 		return nil
 
 	default:
-		out, err := e.runTransferIO(ctx, action, localDir, maxBytes)
+		out, err := e.runTransferIO(ctx, action, baseline, localDir, maxBytes)
 		if err != nil {
 			return err
 		}

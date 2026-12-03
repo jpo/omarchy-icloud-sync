@@ -2,11 +2,15 @@ package cli_test
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jpo/icloud-sync/internal/cli"
+	"github.com/jpo/icloud-sync/internal/config"
+	"github.com/jpo/icloud-sync/internal/models"
+	"github.com/jpo/icloud-sync/internal/state"
 	"github.com/jpo/icloud-sync/internal/systemd"
 )
 
@@ -68,5 +72,42 @@ func TestSystemdUnitRendering(t *testing.T) {
 	}
 	if strings.Contains(unit, "PYTHONUNBUFFERED") {
 		t.Errorf("did not expect Python env var in Go unit file:\n%s", unit)
+	}
+}
+
+func TestInitDoesNotRecreateMissingTrackedLocalDir(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	st, err := state.Open(config.GetStateDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remID := "file-1"
+	if err := st.Upsert(state.SyncRecord{RelPath: "important.txt", ItemType: models.ItemTypeFile, RemoteID: &remID}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	missingRoot := filepath.Join(tmp, "moved-aside-iCloud")
+	var out bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{
+		"init",
+		"--apple-id", "bob@icloud.com",
+		"--password-ref", "",
+		"--local-dir", missingRoot,
+		"--conflict-policy", "keep-both",
+		"--delete-policy", "trash",
+		"--poll-interval", "300",
+		"--include-folder", "",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, statErr := os.Stat(missingRoot); !os.IsNotExist(statErr) {
+		t.Fatalf("init recreated missing tracked local_dir: %v", statErr)
 	}
 }

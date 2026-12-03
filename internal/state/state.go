@@ -121,9 +121,9 @@ func buildSQLiteDSN(dbPath string) string {
 	return u.String()
 }
 
-// Open creates or opens a SQLite state database at dbPath with private permissions (0700 dir, 0600 db).
+// Open creates or opens a SQLite state database at dbPath with private permissions (0600 db).
 func Open(dbPath string) (*Store, error) {
-	if _, err := config.EnsurePrivateDir(filepath.Dir(dbPath)); err != nil {
+	if err := config.EnsureDirForPrivateFile(filepath.Dir(dbPath), config.GetStateDir()); err != nil {
 		return nil, err
 	}
 	// Pre-create with 0600 if absent so the database is never world-readable.

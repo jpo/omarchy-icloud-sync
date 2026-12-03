@@ -11,7 +11,7 @@ import (
 
 func TestConfigRoundTripAndValidation(t *testing.T) {
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.toml")
+	cfgPath := filepath.Join(dir, "new-config-dir", "config.toml")
 
 	cfg := config.DefaultConfig()
 	cfg.AppleID = "alice@icloud.com"
@@ -97,5 +97,35 @@ func TestConfigValidationRejectsBadValues(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestConfigSavePreservesExistingCustomDirPermissions(t *testing.T) {
+	customDir := filepath.Join(t.TempDir(), "shared-parent")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(customDir, "custom.toml")
+	cfg := config.DefaultConfig()
+	cfg.AppleID = "alice@icloud.com"
+	if _, err := config.Save(cfg, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	dirInfo, err := os.Stat(customDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o755 {
+		t.Fatalf("custom parent dir perm changed to %o, want 0755", perm)
+	}
+	fileInfo, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("config file perm = %o, want 0600", perm)
 	}
 }

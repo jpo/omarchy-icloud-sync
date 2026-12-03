@@ -314,7 +314,25 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid configuration: %w", err)
 			}
-			_ = os.MkdirAll(cfg.LocalDir, 0o755)
+			// Never recreate a missing local_dir if state.db already tracks synced items;
+			// doing so would bypass the missing-root guard on the next sync.
+			shouldCreateDir := true
+			if _, statErr := os.Stat(cfg.LocalDir); errors.Is(statErr, os.ErrNotExist) {
+				dbPath := config.GetStateDBPath()
+				if _, dbErr := os.Stat(dbPath); dbErr == nil {
+					if st, openErr := state.Open(dbPath); openErr == nil {
+						files, folders, countErr := st.CountItems()
+						_ = st.Close()
+						if countErr == nil && (files+folders) > 0 {
+							shouldCreateDir = false
+							fmt.Fprintf(out, "Warning: local_dir %s does not exist while state.db tracks %d item(s); refusing to recreate an empty directory.\n", cfg.LocalDir, files+folders)
+						}
+					}
+				}
+			}
+			if shouldCreateDir {
+				_ = os.MkdirAll(cfg.LocalDir, 0o755)
+			}
 			fmt.Fprintf(out, "Saved configuration to %s\n", saved)
 			fmt.Fprintln(out, "Next step: run 'icloud-sync login' to authenticate with Apple ID + 2FA.")
 			return nil

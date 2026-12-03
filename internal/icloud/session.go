@@ -71,10 +71,11 @@ type Session struct {
 	appleID        string
 	sessionDir     string
 	sessionPath    string
-	clearGen       uint64
-	cleared        bool
-	hasPersisted   bool
-	generation     string
+	clearGen           uint64
+	cleared            bool
+	hasPersisted       bool
+	pendingRotation    bool
+	generation         string
 	homeURL        string
 	clientID       string
 	data               map[string]string
@@ -244,22 +245,26 @@ func (s *Session) saveLocked() error {
 		return nil
 	}
 	// Check on-disk session file to detect external logout or re-login by another process.
-	if diskRaw, err := os.ReadFile(s.sessionPath); err == nil {
-		var diskPS PersistedSession
-		if json.Unmarshal(diskRaw, &diskPS) == nil {
-			if diskPS.ClientID != "" && diskPS.ClientID != s.clientID {
-				s.cleared = true
-				return nil
+	// Skip the generation-mismatch check only when this session is explicitly claiming a new
+	// rotated generation on its first real auth response.
+	if !s.pendingRotation {
+		if diskRaw, err := os.ReadFile(s.sessionPath); err == nil {
+			var diskPS PersistedSession
+			if json.Unmarshal(diskRaw, &diskPS) == nil {
+				if diskPS.ClientID != "" && diskPS.ClientID != s.clientID {
+					s.cleared = true
+					return nil
+				}
+				if diskPS.Generation != "" && diskPS.Generation != s.generation {
+					s.cleared = true
+					return nil
+				}
 			}
-			if diskPS.Generation != "" && diskPS.Generation != s.generation {
-				s.cleared = true
-				return nil
-			}
+		} else if errors.Is(err, os.ErrNotExist) && s.hasPersisted {
+			// Our session file previously existed on disk and was removed externally (e.g. logout).
+			s.cleared = true
+			return nil
 		}
-	} else if errors.Is(err, os.ErrNotExist) && s.hasPersisted {
-		// Our session file previously existed on disk and was removed externally (e.g. logout).
-		s.cleared = true
-		return nil
 	}
 	ps := PersistedSession{
 		AppleID:    s.appleID,
@@ -282,16 +287,19 @@ func (s *Session) saveLocked() error {
 	}
 	_ = os.Chmod(s.sessionPath, 0o600)
 	s.hasPersisted = true
+	s.pendingRotation = false
 	return nil
 }
 
-// RotateGeneration starts a fresh session generation on disk and clears stale auth tokens
-// so any concurrent stale daemon process holding an older generation refuses to overwrite this login.
-func (s *Session) RotateGeneration() error {
+// PrepareNewGeneration stages a fresh session generation in memory and clears stale in-memory
+// auth tokens without modifying disk until the first real authentication response arrives.
+// Once persisted on that response, any stale daemon holding an older generation refuses to overwrite it.
+func (s *Session) PrepareNewGeneration() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.generation = uuid.New().String()
+	s.pendingRotation = true
 	s.cleared = false
 	s.clearGen = getSessionClearGen(s.sessionDir)
 	delete(s.data, "session_token")
@@ -299,32 +307,6 @@ func (s *Session) RotateGeneration() error {
 	delete(s.data, "scnt")
 	delete(s.data, "session_id")
 	delete(s.data, "grant_code")
-
-	ps := PersistedSession{
-		AppleID:    s.appleID,
-		ClientID:   s.clientID,
-		Generation: s.generation,
-		Data:       s.data,
-		Cookies:    s.cookies,
-	}
-	raw, err := json.MarshalIndent(ps, "", "  ")
-	if err != nil {
-		return err
-	}
-	if _, err := config.EnsurePrivateDir(filepath.Dir(s.sessionPath)); err != nil {
-		return err
-	}
-	tmp := s.sessionPath + ".tmp-" + uuid.New().String()
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.sessionPath); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(s.sessionPath, 0o600)
-	s.hasPersisted = true
-	return nil
 }
 
 // ClientID returns the stable session client UUID.
@@ -596,7 +578,7 @@ func (s *Session) absorbResponse(respURL *url.URL, resp *http.Response) {
 		changed = true
 	}
 
-	if changed {
+	if changed || (s.pendingRotation && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 500) {
 		_ = s.saveLocked()
 	}
 }
