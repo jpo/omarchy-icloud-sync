@@ -213,13 +213,20 @@ func (s *Store) GetAll() (map[string]SyncRecord, error) {
 	return out, rows.Err()
 }
 
-// Upsert inserts or updates a single baseline record immediately.
+// Upsert inserts or updates a single baseline record and clears any pending_restore marker
+// for the path in a single atomic transaction.
 func (s *Store) Upsert(rec SyncRecord) error {
 	ts := rec.LastSyncedAt
 	if ts == 0 {
 		ts = nowFloat()
 	}
-	_, err := s.db.Exec(`
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`
 		INSERT INTO items (
 			rel_path, item_type, remote_id, remote_drivewsid, remote_etag,
 			remote_mtime, remote_size, local_mtime, local_size, local_sha256,
@@ -248,14 +255,31 @@ func (s *Store) Upsert(rec SyncRecord) error {
 		ptrToNullInt64(rec.LocalSize),
 		ptrToNullStr(rec.LocalSHA256),
 		ts,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM pending_restore WHERE rel_path = ?", rec.RelPath); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// Delete removes a path from the baseline.
+// Delete removes a path from the baseline and clears any pending_restore marker
+// in a single atomic transaction.
 func (s *Store) Delete(relPath string) error {
-	_, err := s.db.Exec("DELETE FROM items WHERE rel_path = ?", relPath)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec("DELETE FROM items WHERE rel_path = ?", relPath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM pending_restore WHERE rel_path = ?", relPath); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CountItems returns (fileCount, folderCount) currently tracked.

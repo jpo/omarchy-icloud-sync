@@ -300,3 +300,46 @@ func TestPlanSyncSkippedSymlinkRetainsBaselineWhenRemoteDeleted(t *testing.T) {
 		t.Fatalf("expected baseline to be retained (no forget_baseline) while path is a skipped symlink, got %+v", actions)
 	}
 }
+
+func TestPlanSyncPendingRestoreRejectsSameSizeSameMtimeDifferentContent(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"doc/child": {
+			RelPath:      "doc/child",
+			ItemType:     models.ItemTypeFile,
+			RemoteID:     strPtr("f1"),
+			RemoteETag:   strPtr("e1"),
+			RemoteSize:   i64Ptr(3),
+			RemoteMtime:  f64Ptr(1000),
+			LocalSize:    i64Ptr(3),
+			LocalMtime:   f64Ptr(1000),
+			LocalSHA256:  strPtr("hash-AAA"),
+			LastSyncedAt: 900, // outside racy-mtime window
+		},
+	}
+	local := map[string]models.LocalItem{
+		"doc/child": {RelPath: "doc/child", ItemType: models.ItemTypeFile, Size: 3, Mtime: 1000},
+	}
+	remote := map[string]models.RemoteItem{
+		"doc/child": {RelPath: "doc/child", ItemType: models.ItemTypeFile, RemoteID: "f1", ETag: strPtr("e1"), Size: 3, Mtime: 1000},
+	}
+
+	// Different bytes with identical size+mtime must NOT clear pending_restore via record_only!
+	actionsDiff := planner.PlanSync(base, local, remote, planner.Options{
+		ConflictPolicy:  config.ConflictKeepBoth,
+		PendingRestores: map[string]struct{}{"doc/child": {}},
+		HashFn:          func(*models.LocalItem) (string, error) { return "hash-BBB", nil },
+	})
+	if len(actionsDiff) != 1 || actionsDiff[0].Kind != models.ActionConflictKeepBoth {
+		t.Fatalf("expected conflict_keep_both for mismatched pending restore, got %+v", actionsDiff)
+	}
+
+	// Matching SHA-256 against unchanged remote may clear pending_restore via record_only.
+	actionsSame := planner.PlanSync(base, local, remote, planner.Options{
+		ConflictPolicy:  config.ConflictKeepBoth,
+		PendingRestores: map[string]struct{}{"doc/child": {}},
+		HashFn:          func(*models.LocalItem) (string, error) { return "hash-AAA", nil },
+	})
+	if len(actionsSame) != 1 || actionsSame[0].Kind != models.ActionRecordOnly {
+		t.Fatalf("expected record_only for content-verified matching pending restore, got %+v", actionsSame)
+	}
+}

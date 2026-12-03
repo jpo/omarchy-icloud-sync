@@ -378,17 +378,43 @@ func PlanSync(
 		lChanged := localChanged(local, base, opts.HashFn)
 		rChanged := remoteChanged(remote, base)
 
-		if !lChanged && !rChanged {
-			if _, pendingRestore := opts.PendingRestores[relPath]; pendingRestore {
+		if _, pendingRestore := opts.PendingRestores[relPath]; pendingRestore {
+			if local.ItemType == models.ItemTypeFile && remote.ItemType == models.ItemTypeFile {
+				// Never trust size+mtime alone to clear a pending file restore; require an exact
+				// SHA-256 match against a trustworthy baseline checksum for an unchanged remote.
+				if !rChanged && base.LocalSHA256 != nil && *base.LocalSHA256 != "" && opts.HashFn != nil {
+					if digest, err := opts.HashFn(local); err == nil && digest == *base.LocalSHA256 {
+						actions = append(actions, models.SyncAction{
+							Kind:       models.ActionRecordOnly,
+							RelPath:    relPath,
+							ItemType:   models.ItemTypeFile,
+							Reason:     "clearing pending restore for content-verified local file",
+							LocalItem:  local,
+							RemoteItem: remote,
+						})
+						continue
+					}
+				}
+				actions = append(actions, resolveFileConflict(
+					relPath, local, remote, opts.ConflictPolicy,
+					"local file exists while remote restore is pending",
+				))
+				continue
+			}
+			if local.ItemType == models.ItemTypeFolder && remote.ItemType == models.ItemTypeFolder {
 				actions = append(actions, models.SyncAction{
 					Kind:       models.ActionRecordOnly,
 					RelPath:    relPath,
-					ItemType:   remote.ItemType,
-					Reason:     "clearing pending restore for matching local item",
+					ItemType:   models.ItemTypeFolder,
+					Reason:     "clearing pending restore for matching local folder",
 					LocalItem:  local,
 					RemoteItem: remote,
 				})
+				continue
 			}
+		}
+
+		if !lChanged && !rChanged {
 			continue
 		}
 

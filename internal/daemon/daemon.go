@@ -167,11 +167,13 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 	defer store.Close()
 
+	engineRan := false
 	remote, err := d.RemoteFactory(ctx, d.Config)
 	if err == nil {
 		eng := engine.New(d.Config, store, remote)
 		lastFull, _ := store.GetLastFullScanTime()
 		needFull := lastFull == nil || (nowFloat()-*lastFull) >= 86400.0
+		engineRan = true
 		var result *models.SyncResult
 		result, err = eng.RunSync(ctx, engine.SyncOptions{
 			DryRun:   false,
@@ -217,13 +219,15 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 
 	if errors.Is(err, models.ErrAuthRequired) {
 		slog.Error("authentication required", "err", err)
-		_ = store.RecordRun(state.SyncRunInfo{
-			StartedAt:  startedAt,
-			FinishedAt: nowFloat(),
-			Status:     "auth_required",
-			Errors:     1,
-			Message:    err.Error(),
-		})
+		if !engineRan {
+			_ = store.RecordRun(state.SyncRunInfo{
+				StartedAt:  startedAt,
+				FinishedAt: nowFloat(),
+				Status:     "auth_required",
+				Errors:     1,
+				Message:    err.Error(),
+			})
+		}
 		if d.Config.NotifyOnAuthRequired {
 			d.Notifier.Send(
 				"iCloud Sync: Re-authentication Required",
@@ -241,13 +245,15 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 
 	if errors.Is(err, models.ErrRateLimited) {
 		slog.Warn("rate limited by Apple", "err", err)
-		_ = store.RecordRun(state.SyncRunInfo{
-			StartedAt:  startedAt,
-			FinishedAt: nowFloat(),
-			Status:     "error",
-			Errors:     1,
-			Message:    err.Error(),
-		})
+		if !engineRan {
+			_ = store.RecordRun(state.SyncRunInfo{
+				StartedAt:  startedAt,
+				FinishedAt: nowFloat(),
+				Status:     "error",
+				Errors:     1,
+				Message:    err.Error(),
+			})
+		}
 		backoff := pollInterval * 2
 		if backoff < 900*time.Second {
 			backoff = 900 * time.Second
@@ -256,13 +262,15 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 
 	slog.Error("sync cycle failed", "err", err)
-	_ = store.RecordRun(state.SyncRunInfo{
-		StartedAt:  startedAt,
-		FinishedAt: nowFloat(),
-		Status:     "error",
-		Errors:     1,
-		Message:    err.Error(),
-	})
+	if !engineRan {
+		_ = store.RecordRun(state.SyncRunInfo{
+			StartedAt:  startedAt,
+			FinishedAt: nowFloat(),
+			Status:     "error",
+			Errors:     1,
+			Message:    err.Error(),
+		})
+	}
 	if d.Config.NotifyOnError {
 		d.Notifier.Send(
 			"iCloud Sync Error",

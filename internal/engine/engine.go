@@ -965,8 +965,13 @@ func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.Sync
 }
 
 // RunSync performs one complete 3-way sync pass.
-func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncResult, error) {
+func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.SyncResult, retErr error) {
 	startedAt := nowUnixFloat()
+	if !opts.DryRun {
+		defer func() {
+			e.recordRunSummary(startedAt, res, retErr)
+		}()
+	}
 	localDir := e.Config.LocalDir
 
 	baseline, err := e.State.GetAll()
@@ -1034,9 +1039,6 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		opts.Progress.OnPhase("scan_local")
 	}
 	if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
-		if !opts.DryRun {
-			e.recordRunSummary(startedAt, nil, err)
-		}
 		return nil, err
 	}
 	localItems, skippedSymlinks, err := scanLocalTreeWithSymlinks(localDir, pathFilter)
@@ -1044,14 +1046,11 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 		return nil, err
 	}
 	if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
-		if !opts.DryRun {
-			e.recordRunSummary(startedAt, nil, err)
-		}
 		return nil, err
 	}
 
 	if streaming, ok := e.Remote.(StreamingDriveBackend); ok {
-		return e.runStreamingSync(ctx, streaming, startedAt, localDir, expectedDirID, pathFilter, filterSig, filterChanged, needRemoteAccountBind, baseline, localItems, skippedSymlinks, pendingRestores, folderCache, effectiveFullScan, opts)
+		return e.runStreamingSync(ctx, streaming, localDir, expectedDirID, pathFilter, filterSig, filterChanged, needRemoteAccountBind, baseline, localItems, skippedSymlinks, pendingRestores, folderCache, effectiveFullScan, opts)
 	}
 
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
@@ -1068,9 +1067,6 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	}
 	remoteItems, err := e.Remote.ListTree(ctx, pathFilter, listOpts)
 	if err != nil {
-		if !opts.DryRun {
-			e.recordRunSummary(startedAt, nil, err)
-		}
 		return nil, err
 	}
 	if needRemoteAccountBind {
@@ -1103,16 +1099,14 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (*models.SyncRes
 	}
 
 	if err := e.executePlan(ctx, actions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
-		e.recordRunSummary(startedAt, result, err)
 		return result, err
 	}
 	if !filterChanged || len(result.Errors) == 0 {
-		e.updateFolderCache(remoteItems, result, effectiveFullScan || len(folderCache) == 0)
+		e.updateFolderCache(remoteItems, result, skippedSymlinks, effectiveFullScan || len(folderCache) == 0)
 	}
 	if len(result.Errors) == 0 {
 		_ = e.State.SetMeta("filter_signature", filterSig)
 	}
-	e.recordRunSummary(startedAt, result, nil)
 	return result, nil
 }
 
@@ -1126,7 +1120,6 @@ type syncUnit struct {
 func (e *Engine) runStreamingSync(
 	ctx context.Context,
 	streaming StreamingDriveBackend,
-	startedAt float64,
 	localDir string,
 	expectedDirID string,
 	pathFilter *ignore.PathFilter,
@@ -1147,9 +1140,6 @@ func (e *Engine) runStreamingSync(
 
 	rootRemote, err := streaming.ListRootEntries(ctx, pathFilter)
 	if err != nil {
-		if !opts.DryRun {
-			e.recordRunSummary(startedAt, nil, err)
-		}
 		return nil, err
 	}
 	if needRemoteAccountBind {
@@ -1223,7 +1213,6 @@ func (e *Engine) runStreamingSync(
 		result.ActionsPlanned = append(result.ActionsPlanned, rootActions...)
 		if !opts.DryRun && len(rootActions) > 0 {
 			if err := e.executePlan(ctx, rootActions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
-				e.recordRunSummary(startedAt, result, err)
 				return result, err
 			}
 		}
@@ -1278,16 +1267,12 @@ func (e *Engine) runStreamingSync(
 			result.ActionsPlanned = append(result.ActionsPlanned, parentActions...)
 			if !opts.DryRun && len(parentActions) > 0 {
 				if err := e.executePlan(ctx, parentActions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
-					e.recordRunSummary(startedAt, result, err)
 					return result, err
 				}
 			}
 
 			directChildren, err := streaming.ListDirectChildren(ctx, folderName, pathFilter)
 			if err != nil {
-				if !opts.DryRun {
-					e.recordRunSummary(startedAt, result, err)
-				}
 				return result, err
 			}
 
@@ -1345,7 +1330,6 @@ func (e *Engine) runStreamingSync(
 				result.ActionsPlanned = append(result.ActionsPlanned, dfActions...)
 				if !opts.DryRun && len(dfActions) > 0 {
 					if err := e.executePlan(ctx, dfActions, baseline, localDir, expectedDirID, result, opts.Progress); err != nil {
-						e.recordRunSummary(startedAt, result, err)
 						return result, err
 					}
 				}
@@ -1445,9 +1429,6 @@ func (e *Engine) runStreamingSync(
 			}
 			subRemote, err = streaming.ListSubtree(ctx, unit.relPath, pathFilter, subOpts)
 			if err != nil {
-				if !opts.DryRun {
-					e.recordRunSummary(startedAt, result, err)
-				}
 				return result, err
 			}
 		} else {
@@ -1478,7 +1459,6 @@ func (e *Engine) runStreamingSync(
 				execErr := e.executePlan(ctx, subActions, baseline, localDir, expectedDirID, unitResult, opts.Progress)
 				result.Merge(unitResult)
 				if execErr != nil {
-					e.recordRunSummary(startedAt, result, execErr)
 					return result, execErr
 				}
 			}
@@ -1489,7 +1469,7 @@ func (e *Engine) runStreamingSync(
 					deferredCacheRemotes = append(deferredCacheRemotes, subRemote)
 				}
 			} else {
-				e.checkpointSubtreeCache(subRemote, unitResult)
+				e.checkpointSubtreeCache(subRemote, unitResult, skippedSymlinks)
 			}
 		}
 
@@ -1504,10 +1484,10 @@ func (e *Engine) runStreamingSync(
 
 	if !filterChanged || len(result.Errors) == 0 {
 		for _, remMap := range deferredCacheRemotes {
-			e.checkpointSubtreeCache(remMap, result)
+			e.checkpointSubtreeCache(remMap, result, skippedSymlinks)
 		}
 		if len(expandedParents) > 0 {
-			e.checkpointSubtreeCache(expandedParents, result)
+			e.checkpointSubtreeCache(expandedParents, result, skippedSymlinks)
 		}
 		_ = e.State.PruneFolderCache(allRemoteFolders)
 	}
@@ -1519,7 +1499,6 @@ func (e *Engine) runStreamingSync(
 		_ = e.State.SetMeta("filter_signature", filterSig)
 	}
 
-	e.recordRunSummary(startedAt, result, nil)
 	return result, nil
 }
 
@@ -2097,17 +2076,26 @@ func (e *Engine) runTransferIO(
 
 		// When replacing an existing untracked remote file (e.g. initial sync or rebuilt baseline
 		// under prefer-local), verify content equality before uploading so identical cloud documents
-		// are not moved to Trash and recreated with a new remote ID.
+		// are not moved to Trash and recreated with a new remote ID. Use a private 0700 temp dir
+		// so neither the verification download nor the downloader's staging file is exposed in /tmp.
 		if action.RemoteItem != nil {
 			if _, inBaseline := baseline[relPath]; !inBaseline && stBefore.Size() == action.RemoteItem.Size {
-				tmpPath := filepath.Join(os.TempDir(), "icloud-sync-verify-"+uuid.New().String())
+				verifyDir, mkErr := os.MkdirTemp("", "icloud-sync-verify-*")
+				if mkErr != nil {
+					return transferOutcome{}, fmt.Errorf("cannot create private verification directory for %q: %w", relPath, mkErr)
+				}
+				if chErr := os.Chmod(verifyDir, 0o700); chErr != nil {
+					_ = os.RemoveAll(verifyDir)
+					return transferOutcome{}, fmt.Errorf("cannot secure verification directory for %q: %w", relPath, chErr)
+				}
+				tmpPath := filepath.Join(verifyDir, "verify-file")
 				dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
 				if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
-					_ = os.Remove(tmpPath)
+					_ = os.RemoveAll(verifyDir)
 					return transferOutcome{}, fmt.Errorf("cannot verify remote content before replacing %q: %w", relPath, err)
 				}
 				remoteSHA, err := ComputeSHA256(tmpPath)
-				_ = os.Remove(tmpPath)
+				_ = os.RemoveAll(verifyDir)
 				if err != nil {
 					return transferOutcome{}, err
 				}
@@ -2287,7 +2275,6 @@ func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.S
 			})
 			return err
 		}
-		_ = e.State.ClearPendingRestore(outcome.record.RelPath)
 	}
 	if outcome.uploaded != "" {
 		result.Uploaded = append(result.Uploaded, outcome.uploaded)
@@ -2318,11 +2305,7 @@ func (e *Engine) executeAction(
 	}
 	relPath := action.RelPath
 	if action.Kind == models.ActionForgetBaseline {
-		if err := e.State.Delete(relPath); err != nil {
-			return err
-		}
-		_ = e.State.ClearPendingRestore(relPath)
-		return nil
+		return e.State.Delete(relPath)
 	}
 	localPath, err := safeResolveLocalPath(localDir, relPath)
 	if err != nil {
@@ -2350,7 +2333,6 @@ func (e *Engine) executeAction(
 		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)); err != nil {
 			return err
 		}
-		_ = e.State.ClearPendingRestore(relPath)
 		result.MkdirLocal = append(result.MkdirLocal, relPath)
 		return nil
 
@@ -2536,7 +2518,27 @@ func buildRecord(
 	}
 }
 
-func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult) {
+func isUnderAnyPath(relPath string, prefixes map[string]struct{}) bool {
+	if len(prefixes) == 0 {
+		return false
+	}
+	if _, ok := prefixes[relPath]; ok {
+		return true
+	}
+	for cur := relPath; ; {
+		idx := strings.LastIndexByte(cur, '/')
+		if idx <= 0 {
+			break
+		}
+		cur = cur[:idx]
+		if _, ok := prefixes[cur]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult, skippedSymlinks map[string]struct{}) {
 	now := nowUnixFloat()
 	var fps []state.FolderFingerprint
 	for relPath, item := range remoteItems {
@@ -2575,19 +2577,36 @@ func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem
 	for _, n := range result.Skipped {
 		dirty[n.RelPath] = struct{}{}
 	}
+	// Invalidate the containing folder's cache whenever a skipped symlink prevents recording any
+	// remote item (tracked or untracked) so later incremental scans never omit that item.
+	if len(skippedSymlinks) > 0 {
+		for relPath := range remoteItems {
+			if isUnderAnyPath(relPath, skippedSymlinks) {
+				dirty[relPath] = struct{}{}
+			}
+		}
+		for sym := range skippedSymlinks {
+			for relPath := range remoteItems {
+				if relPath == sym || strings.HasPrefix(sym, relPath+"/") {
+					dirty[sym] = struct{}{}
+					break
+				}
+			}
+		}
+	}
 	if len(dirty) > 0 {
 		_ = e.State.InvalidateFolderCache(dirty)
 	}
 }
 
-func (e *Engine) updateFolderCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult, fullScan bool) {
+func (e *Engine) updateFolderCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult, skippedSymlinks map[string]struct{}, fullScan bool) {
 	validFolders := make(map[string]struct{})
 	for relPath, item := range remoteItems {
 		if item.ItemType == models.ItemTypeFolder {
 			validFolders[relPath] = struct{}{}
 		}
 	}
-	e.checkpointSubtreeCache(remoteItems, result)
+	e.checkpointSubtreeCache(remoteItems, result, skippedSymlinks)
 	_ = e.State.PruneFolderCache(validFolders)
 	if fullScan && len(result.Errors) == 0 {
 		_, _ = e.State.RecordFullScanTime()
@@ -2602,11 +2621,15 @@ func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, 
 	errCount := len(result.Errors)
 	var errParts []string
 	if runErr != nil {
-		status = "error"
+		if errors.Is(runErr, models.ErrAuthRequired) {
+			status = "auth_required"
+		} else {
+			status = "error"
+		}
 		errCount++
 		errParts = append(errParts, runErr.Error())
 	}
-	if len(result.Errors) > 0 {
+	if status == "ok" && len(result.Errors) > 0 {
 		status = "error"
 	}
 	limit := len(result.Errors)

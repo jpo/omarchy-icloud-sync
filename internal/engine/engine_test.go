@@ -2974,3 +2974,170 @@ func TestSubtreeListingFailureReturnsAccumulatedResultAndRecordsHistory(t *testi
 		t.Fatalf("expected SQLite history message to include listing error, got %q", lastRun.Message)
 	}
 }
+
+type inspectVerifyDirRemote struct {
+	*fakeRemote
+	seenVerifyDir  string
+	seenVerifyPerm os.FileMode
+}
+
+func (r *inspectVerifyDirRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	dir := filepath.Dir(destPath)
+	r.seenVerifyDir = dir
+	if fi, err := os.Stat(dir); err == nil {
+		r.seenVerifyPerm = fi.Mode().Perm()
+	}
+	return r.fakeRemote.DownloadFile(ctx, remote, destPath)
+}
+
+func TestPreferLocalVerificationDownloadUsesPrivate0700Dir(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	_ = os.MkdirAll(localDir, 0o755)
+	if err := os.WriteFile(filepath.Join(localDir, "secret.txt"), []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("secret.txt", []byte("private"))
+	rem := &inspectVerifyDirRemote{fakeRemote: baseRem}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictPreferLocal
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if rem.seenVerifyDir == "" {
+		t.Fatal("expected prefer-local verification download to run")
+	}
+	if filepath.Clean(rem.seenVerifyDir) == filepath.Clean(os.TempDir()) {
+		t.Fatalf("verification download wrote directly into shared temp dir %q", rem.seenVerifyDir)
+	}
+	if rem.seenVerifyPerm != 0o700 {
+		t.Fatalf("verification dir permissions = %04o, want 0700", rem.seenVerifyPerm)
+	}
+	if _, err := os.Stat(rem.seenVerifyDir); !os.IsNotExist(err) {
+		t.Fatalf("verification temp dir %q was not cleaned up: %v", rem.seenVerifyDir, err)
+	}
+}
+
+func TestPendingRestoreWithRecreatedDifferentContentDoesNotSilentlyDiverge(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFolder("doc", 1, 3)
+	baseRem.addFile("doc/child.txt", []byte("AAA"))
+	rem := &failingSubtreeRemote{fakeRemote: baseRem}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Stat(filepath.Join(localDir, "doc", "child.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace doc with a file and fail child download on Run 1 so doc/child.txt stays in pending_restore.
+	_ = os.RemoveAll(filepath.Join(localDir, "doc"))
+	_ = os.WriteFile(filepath.Join(localDir, "doc"), []byte("local-doc"), 0o644)
+	rem.failPath = "doc/child.txt"
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recreate doc/child.txt with SAME size (3) and SAME mtime, but DIFFERENT bytes ("BBB")!
+	childPath := filepath.Join(localDir, "doc", "child.txt")
+	if err := os.WriteFile(childPath, []byte("BBB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(childPath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2 must NOT silently record BBB as synced against remote AAA; keep-both must preserve BBB and restore AAA!
+	rem.failPath = ""
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Conflicts) != 1 || res2.Conflicts[0].OriginalPath != "doc/child.txt" {
+		t.Fatalf("expected keep-both conflict for diverged pending restore, got conflicts=%+v", res2.Conflicts)
+	}
+	gotChild, _ := os.ReadFile(childPath)
+	gotConflict, _ := os.ReadFile(filepath.Join(localDir, filepath.FromSlash(res2.Conflicts[0].ConflictCopy)))
+	if string(gotChild) != "AAA" || string(gotConflict) != "BBB" {
+		t.Fatalf("unexpected contents after pending restore reconciliation: child=%q conflict=%q", gotChild, gotConflict)
+	}
+	pending, err := st.GetPendingRestores()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected pending_restore to be cleared after conflict resolution, got %+v", pending)
+	}
+}
+
+func TestSkippedSymlinkInvalidatesFolderCacheForUntrackedRemoteChild(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("work", 1, 5)
+	rem.addFile("work/existing.txt", []byte("hello"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a local symlink at work/new.txt AND add an untracked remote file work/new.txt.
+	target := filepath.Join(tmp, "external.txt")
+	_ = os.WriteFile(target, []byte("ext"), 0o644)
+	if err := os.Symlink(target, filepath.Join(localDir, "work", "new.txt")); err != nil {
+		t.Fatal(err)
+	}
+	rem.addFolder("work", 2, 9)
+	rem.addFile("work/new.txt", []byte("from-cloud"))
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{FullScan: true}); err != nil {
+		t.Fatal(err)
+	}
+	fc, err := st.GetFolderCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, cached := fc["work"]; cached {
+		t.Fatal("folder 'work' remained cached in folder_cache even though a symlink skipped untracked remote child work/new.txt!")
+	}
+}

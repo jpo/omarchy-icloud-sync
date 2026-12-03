@@ -2,15 +2,21 @@ package daemon_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/daemon"
 	"github.com/jpo/icloud-sync/internal/engine"
+	"github.com/jpo/icloud-sync/internal/ignore"
 	"github.com/jpo/icloud-sync/internal/models"
 	"github.com/jpo/icloud-sync/internal/notify"
 	"github.com/jpo/icloud-sync/internal/state"
@@ -204,5 +210,99 @@ func TestDaemonFailsClosedWhenStateDBUnreadable(t *testing.T) {
 	}
 	if _, statErr := os.Stat(localDir); !os.IsNotExist(statErr) {
 		t.Fatalf("daemon recreated missing localDir despite unreadable state.db: %v", statErr)
+	}
+}
+
+type daemonPartialFailRemote struct{}
+
+func (daemonPartialFailRemote) ListTree(context.Context, *ignore.PathFilter, engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	return nil, errors.New("unused")
+}
+
+func (daemonPartialFailRemote) ListRootEntries(context.Context, *ignore.PathFilter) (map[string]models.RemoteItem, error) {
+	et1 := "et-root"
+	et2 := "et-sub"
+	one := 1
+	var q int64 = 5
+	return map[string]models.RemoteItem{
+		"root.txt": {RelPath: "root.txt", ItemType: models.ItemTypeFile, RemoteID: "f-root", DrivewsID: "FILE::root", ETag: &et1, Size: 7, Mtime: 1700000000},
+		"sub":      {RelPath: "sub", ItemType: models.ItemTypeFolder, RemoteID: "d-sub", DrivewsID: "FOLDER::sub", ETag: &et2, DirectChildrenCount: &one, FileCount: &one, AssetQuota: &q},
+	}, nil
+}
+
+func (daemonPartialFailRemote) ListDirectChildren(context.Context, string, *ignore.PathFilter) (map[string]models.RemoteItem, error) {
+	return nil, errors.New("unused")
+}
+
+func (daemonPartialFailRemote) ListSubtree(context.Context, string, *ignore.PathFilter, engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	return nil, errors.New("subtree list boom")
+}
+
+func (daemonPartialFailRemote) DownloadFile(_ context.Context, _ models.RemoteItem, destPath string) error {
+	return os.WriteFile(destPath, []byte("root-ok"), 0o644)
+}
+
+func (daemonPartialFailRemote) UploadFile(context.Context, string, string, *models.RemoteItem) (models.RemoteItem, error) {
+	return models.RemoteItem{}, errors.New("unused")
+}
+
+func (daemonPartialFailRemote) Mkdir(context.Context, string) (models.RemoteItem, error) {
+	return models.RemoteItem{}, errors.New("unused")
+}
+
+func (daemonPartialFailRemote) Delete(context.Context, models.RemoteItem, bool) error {
+	return errors.New("unused")
+}
+
+func TestDaemonPartialFailureRecordsSingleRunWithCompletedTransfers(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	cfg.NotifyOnError = false
+
+	dbPath := filepath.Join(tmp, "state.db")
+	lockPath := filepath.Join(tmp, "sync.lock")
+
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: dbPath,
+		LockPath:    lockPath,
+		Notifier:    notify.New("icloud-sync", time.Hour),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			return daemonPartialFailRemote{}, nil
+		},
+	})
+
+	ok, _ := d.RunOnce(context.Background())
+	if ok {
+		t.Fatal("expected RunOnce to return false when subtree listing fails")
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	var runCount int
+	if err := rawDB.QueryRow("SELECT COUNT(*) FROM runs").Scan(&runCount); err != nil {
+		t.Fatal(err)
+	}
+	if runCount != 1 {
+		t.Fatalf("expected exactly 1 run row in SQLite history, got %d", runCount)
+	}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	last, err := st.GetLastRun()
+	if err != nil || last == nil {
+		t.Fatalf("GetLastRun failed: last=%v err=%v", last, err)
+	}
+	if last.Status != "error" || last.Downloaded != 1 || last.Errors == 0 {
+		t.Fatalf("expected single error run preserving downloaded=1, got %+v", last)
+	}
+	if !strings.Contains(last.Message, "subtree list boom") {
+		t.Fatalf("expected failure message to include subtree error, got %q", last.Message)
 	}
 }
