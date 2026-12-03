@@ -520,6 +520,19 @@ func expandAncestorPaths(relPaths map[string]struct{}) map[string]struct{} {
 // UpdateFolderCache atomically saves non-dirty folder fingerprints and deletes all dirty
 // paths (and their ancestor folders) from folder_cache in a single SQLite transaction.
 func (s *Store) UpdateFolderCache(fps []FolderFingerprint, invalidate map[string]struct{}) error {
+	return s.CommitFolderCacheState(fps, invalidate, nil, "", false)
+}
+
+// CommitFolderCacheState atomically saves non-dirty folder fingerprints, deletes dirty paths
+// (and their ancestor folders), optionally prunes folders absent from validFolders, and
+// optionally persists filter_signature and last_full_scan_at in one SQLite transaction.
+func (s *Store) CommitFolderCacheState(
+	fps []FolderFingerprint,
+	invalidate map[string]struct{},
+	validFolders map[string]struct{},
+	filterSig string,
+	recordFullScan bool,
+) error {
 	dirty := expandAncestorPaths(invalidate)
 	var clean []FolderFingerprint
 	for _, fp := range fps {
@@ -527,7 +540,7 @@ func (s *Store) UpdateFolderCache(fps []FolderFingerprint, invalidate map[string
 			clean = append(clean, fp)
 		}
 	}
-	if len(clean) == 0 && len(dirty) == 0 {
+	if len(clean) == 0 && len(dirty) == 0 && validFolders == nil && filterSig == "" && !recordFullScan {
 		return nil
 	}
 
@@ -590,6 +603,61 @@ func (s *Store) UpdateFolderCache(fps []FolderFingerprint, invalidate map[string
 			}
 		}
 		if err := delStmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	if validFolders != nil {
+		rows, err := tx.Query("SELECT rel_path FROM folder_cache")
+		if err != nil {
+			return err
+		}
+		var stale []string
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if _, ok := validFolders[p]; !ok {
+				stale = append(stale, p)
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if len(stale) > 0 {
+			pruneStmt, err := tx.Prepare("DELETE FROM folder_cache WHERE rel_path = ?")
+			if err != nil {
+				return err
+			}
+			for _, p := range stale {
+				if _, err := pruneStmt.Exec(p); err != nil {
+					_ = pruneStmt.Close()
+					return err
+				}
+			}
+			if err := pruneStmt.Close(); err != nil {
+				return err
+			}
+		}
+	}
+
+	if filterSig != "" {
+		if _, err := tx.Exec(`
+			INSERT INTO meta (key, value) VALUES ('filter_signature', ?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value
+		`, filterSig); err != nil {
+			return err
+		}
+	}
+
+	if recordFullScan {
+		nowStr := strconv.FormatFloat(nowFloat(), 'f', 6, 64)
+		if _, err := tx.Exec(`
+			INSERT INTO meta (key, value) VALUES ('last_full_scan_at', ?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value
+		`, nowStr); err != nil {
 			return err
 		}
 	}

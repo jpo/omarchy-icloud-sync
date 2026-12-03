@@ -12,10 +12,26 @@ import (
 	"sync"
 )
 
-// PathFilter filters relative POSIX paths against ignore globs and include_folders.
+// PathFilter filters relative POSIX paths against ignore globs, literal excluded prefixes, and include_folders.
 type PathFilter struct {
-	IgnorePatterns []string
-	IncludeFolders []string
+	IgnorePatterns   []string
+	IncludeFolders   []string
+	ExcludedPrefixes []string
+}
+
+// AddExcludedPrefix adds a literal relative POSIX path prefix (e.g. an app-internal state dir
+// located inside local_dir) that is always excluded from both local and remote planning.
+func (f *PathFilter) AddExcludedPrefix(relPrefix string) {
+	pfx := strings.Trim(strings.TrimSpace(relPrefix), "/")
+	if pfx == "" || pfx == "." {
+		return
+	}
+	for _, existing := range f.ExcludedPrefixes {
+		if existing == pfx {
+			return
+		}
+	}
+	f.ExcludedPrefixes = append(f.ExcludedPrefixes, pfx)
 }
 
 // New creates a PathFilter from ignore patterns and include folders.
@@ -74,6 +90,11 @@ func (f *PathFilter) IsIgnored(relPath string) bool {
 	if norm == "" {
 		return false
 	}
+	for _, pfx := range f.ExcludedPrefixes {
+		if norm == pfx || strings.HasPrefix(norm, pfx+"/") {
+			return true
+		}
+	}
 	parts := strings.Split(norm, "/")
 	for _, part := range parts {
 		if strings.HasPrefix(part, ".icloud-sync-tmp-") {
@@ -127,6 +148,13 @@ func (f *PathFilter) Signature() string {
 	for _, inc := range f.IncludeFolders {
 		h.Write([]byte(inc))
 		h.Write([]byte{0})
+	}
+	if len(f.ExcludedPrefixes) > 0 {
+		h.Write([]byte("\nexcluded:\n"))
+		for _, pfx := range f.ExcludedPrefixes {
+			h.Write([]byte(pfx))
+			h.Write([]byte{0})
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

@@ -932,3 +932,51 @@ func TestCanceledTrashMidFlightStillRecoversPreviousVersion(t *testing.T) {
 		t.Fatalf("expected previous version to be recovered after mid-flight trash cancel, got recovered=%d", recovered.Load())
 	}
 }
+
+func TestBatchFolderScanReturnsRateLimitedWithoutSplitting(t *testing.T) {
+	var childBatchReqs atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req []map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req) == 1 && req[0]["drivewsid"] == "FOLDER::com.apple.CloudDocs::root" {
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": "FOLDER::com.apple.CloudDocs::root",
+					"docwsid":   "root",
+					"zone":      "com.apple.CloudDocs",
+					"type":      "FOLDER",
+					"items": []map[string]any{
+						{"drivewsid": "FOLDER::com.apple.CloudDocs::a", "docwsid": "a", "name": "A", "type": "FOLDER", "zone": "com.apple.CloudDocs"},
+						{"drivewsid": "FOLDER::com.apple.CloudDocs::b", "docwsid": "b", "name": "B", "type": "FOLDER", "zone": "com.apple.CloudDocs"},
+					},
+				},
+			})
+			return
+		}
+		childBatchReqs.Add(1)
+		if len(req) > 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"reason":"rate limited"}`))
+			return
+		}
+		// If the adapter wrongly splits the batch, single-folder requests would succeed!
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"drivewsid": req[0]["drivewsid"],
+				"type":      "FOLDER",
+				"items":     []any{},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	adapter := icloud.NewTestDriveAdapter(t, srv, t.TempDir())
+	_, err := adapter.ListTree(context.Background(), ignore.New(nil, nil), engine.ListTreeOptions{})
+	if !errors.Is(err, models.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on HTTP 429 batch response, got %v", err)
+	}
+	if got := childBatchReqs.Load(); got != 1 {
+		t.Fatalf("expected 1 batch request without splitting on HTTP 429, got %d requests", got)
+	}
+}

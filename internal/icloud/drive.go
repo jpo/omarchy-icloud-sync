@@ -1031,7 +1031,7 @@ func (a *DriveAdapter) fetchFoldersBatch(
 		return a.retrieveFolders(ctx, payload, timeout)
 	})
 	if err != nil {
-		if errors.Is(err, models.ErrAuthRequired) || errors.Is(err, context.Canceled) {
+		if errors.Is(err, models.ErrAuthRequired) || errors.Is(err, models.ErrRateLimited) || errors.Is(err, context.Canceled) {
 			return nil, err
 		}
 		if !isMulti {

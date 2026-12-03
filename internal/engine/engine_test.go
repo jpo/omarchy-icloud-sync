@@ -3322,3 +3322,243 @@ func TestIgnoredAndUnrelatedLocalSymlinksPreserveFolderCache(t *testing.T) {
 		}
 	}
 }
+
+func TestAppStateAndSessionDirsInsideLocalDirAreExcluded(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	stateHome := filepath.Join(localDir, "app-state")
+	t.Setenv("XDG_STATE_HOME", stateHome)
+
+	sessionDir := filepath.Join(stateHome, "icloud-sync", "session")
+	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "dummy.session"), []byte("secret-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "normal.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(stateHome, "icloud-sync", "state.db")
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rem := newFakeRemote()
+	rem.addFile("app-state/icloud-sync/session/remote.session", []byte("remote-session"))
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	dryRes, err := eng.RunSync(context.Background(), engine.SyncOptions{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range dryRes.ActionsPlanned {
+		if strings.HasPrefix(a.RelPath, "app-state/icloud-sync") {
+			t.Fatalf("dry-run scheduled app state/session entry for sync: %+v", a)
+		}
+	}
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Uploaded) != 1 || res.Uploaded[0] != "normal.txt" {
+		t.Fatalf("expected only normal.txt to upload, got %v", res.Uploaded)
+	}
+	if len(res.Downloaded) != 0 {
+		t.Fatalf("expected remote file inside app state dir to be excluded, got downloaded=%v", res.Downloaded)
+	}
+	if _, uploaded := rem.files["app-state/icloud-sync/session/dummy.session"]; uploaded {
+		t.Fatal("dummy.session was uploaded to remote!")
+	}
+}
+
+type orderedRateLimitRemote struct {
+	*fakeRemote
+	rateLimitRel string
+	okRel        string
+	okDone       chan struct{}
+	allow429     chan struct{}
+	once         sync.Once
+	rateLimited  bool
+}
+
+func (r *orderedRateLimitRemote) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if remote.RelPath == r.rateLimitRel && r.rateLimited {
+		return &models.RateLimitError{Msg: "HTTP 429"}
+	}
+	if remote.RelPath == r.okRel && r.rateLimited {
+		// Wait briefly so the 429 worker returns first and sets abortErr before our result is drained!
+		time.Sleep(40 * time.Millisecond)
+	}
+	return r.fakeRemote.DownloadFile(ctx, remote, destPath)
+}
+
+func TestFatalTransferErrorCommitsAlreadyCompletedParallelWorker(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFile("a_429.txt", []byte("one"))
+	baseRem.addFile("b_ok.txt", []byte("two"))
+	rem := &orderedRateLimitRemote{
+		fakeRemote:   baseRem,
+		rateLimitRel: "a_429.txt",
+		okRel:        "b_ok.txt",
+		rateLimited:  true,
+	}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.TransferWorkers = 2
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if !errors.Is(err, models.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	// b_ok.txt completed on disk in the second worker and MUST have its baseline committed!
+	if _, statErr := os.Stat(filepath.Join(localDir, "b_ok.txt")); statErr != nil {
+		t.Fatalf("expected b_ok.txt to exist on disk: %v", statErr)
+	}
+	all, err := st.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all["b_ok.txt"]; !ok {
+		t.Fatalf("completed parallel transfer b_ok.txt was not committed to baseline (res=%+v)", res)
+	}
+
+	// Deleting b_ok.txt locally before retrying must delete it remotely, NOT re-download it.
+	if err := os.Remove(filepath.Join(localDir, "b_ok.txt")); err != nil {
+		t.Fatal(err)
+	}
+	rem.rateLimited = false
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.DeletedRemote) != 1 || res2.DeletedRemote[0] != "b_ok.txt" {
+		t.Fatalf("expected local delete of previously completed b_ok.txt to propagate remotely, got %+v", res2)
+	}
+}
+
+func TestLocalSymlinkShadowingDeletedRemoteFileInvalidatesFolderCache(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("docs", 1, 5)
+	rem.addFile("docs/note.txt", []byte("hello"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace docs/note.txt with a symlink and delete docs/note.txt remotely (updating docs fingerprint).
+	extFile := filepath.Join(tmp, "ext-note.txt")
+	if err := os.Rename(filepath.Join(localDir, "docs", "note.txt"), extFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extFile, filepath.Join(localDir, "docs", "note.txt")); err != nil {
+		t.Fatal(err)
+	}
+	delete(rem.files, "docs/note.txt")
+	newETag := "etag-docs-empty"
+	zero := 0
+	var zero64 int64
+	rem.folders["docs"] = models.RemoteItem{
+		RelPath:             "docs",
+		ItemType:            models.ItemTypeFolder,
+		RemoteID:            "dir-docs",
+		DrivewsID:           "FOLDER::docs",
+		ETag:                &newETag,
+		DirectChildrenCount: &zero,
+		FileCount:           &zero,
+		AssetQuota:          &zero64,
+	}
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fc, err := st.GetFolderCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, cached := fc["docs"]; cached {
+		t.Fatal("folder 'docs' was cached even though a local symlink left a stale baseline entry for deleted docs/note.txt!")
+	}
+}
+
+func TestFailedFilterSignatureWriteRollsBackFolderCacheAndReturnsError(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("docs", 2, 12)
+	rem.addFile("docs/public.txt", []byte("public"))
+	rem.addFile("docs/secret.txt", []byte("secret"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a SQLite trigger rejecting writes to meta.filter_signature, then change ignore rules.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`CREATE TRIGGER fail_fsig_upd BEFORE UPDATE ON meta WHEN NEW.key = 'filter_signature' BEGIN SELECT RAISE(ABORT, 'injected filter_signature failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgFiltered := cfg
+	cfgFiltered.IgnorePatterns = append(append([]string(nil), cfg.IgnorePatterns...), "secret.txt")
+	engFiltered := engine.New(cfgFiltered, st, rem)
+	if _, err := engFiltered.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected RunSync to fail when filter_signature write fails")
+	}
+
+	// Folder cache MUST remain empty (rolled back atomically with filter_signature)!
+	fc, err := st.GetFolderCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fc) != 0 {
+		t.Fatalf("folder_cache persisted fingerprints despite failed filter_signature commit: %+v", fc)
+	}
+}
