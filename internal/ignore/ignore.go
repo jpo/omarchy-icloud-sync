@@ -137,20 +137,21 @@ func matchPattern(norm string, parts []string, pattern string) bool {
 		return false
 	}
 
-	// Directory-prefix glob like ".git/**" or "node_modules/**"
+	// Directory-prefix glob like ".git/**", "node_modules/**", "private-*/**", or "docs/private-*/**"
 	if strings.HasSuffix(pat, "/**") {
 		prefix := pat[:len(pat)-3]
-		if norm == prefix || strings.HasPrefix(norm, prefix+"/") {
+		if prefix == "" {
 			return true
 		}
 		if !strings.Contains(prefix, "/") {
 			for _, part := range parts {
-				if part == prefix {
+				if fnmatchCase(part, prefix) {
 					return true
 				}
 			}
+			return false
 		}
-		return false
+		return fnmatchCase(norm, prefix) || fnmatchCase(norm, prefix+"/*")
 	}
 
 	// Pattern with a path separator matches full relative path (fnmatchcase semantics, * crosses /).

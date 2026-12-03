@@ -2,6 +2,7 @@ package engine_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/engine"
@@ -3139,5 +3142,183 @@ func TestSkippedSymlinkInvalidatesFolderCacheForUntrackedRemoteChild(t *testing.
 	}
 	if _, cached := fc["work"]; cached {
 		t.Fatal("folder 'work' remained cached in folder_cache even though a symlink skipped untracked remote child work/new.txt!")
+	}
+}
+
+func TestPendingRestoreRecordOnlyFailsIfEditedBeforeExecution(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	baseRem := newFakeRemote()
+	baseRem.addFolder("doc", 1, 3)
+	baseRem.addFile("doc/child.txt", []byte("AAA"))
+	rem := &failingSubtreeRemote{fakeRemote: baseRem}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.ConflictPolicy = config.ConflictKeepBoth
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace doc with a file and fail child download on Run 1 so doc/child.txt stays in pending_restore.
+	_ = os.RemoveAll(filepath.Join(localDir, "doc"))
+	_ = os.WriteFile(filepath.Join(localDir, "doc"), []byte("local-doc"), 0o644)
+	rem.failPath = "doc/child.txt"
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recreate doc/child.txt with matching bytes ("AAA") so planner schedules ActionRecordOnly.
+	childPath := filepath.Join(localDir, "doc", "child.txt")
+	if err := os.WriteFile(childPath, []byte("AAA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit doc/child.txt to "EDITED" right before ActionRecordOnly executes!
+	rem.failPath = ""
+	edited := false
+	res2, err := eng.RunSync(context.Background(), engine.SyncOptions{
+		Progress: &engine.SyncProgress{
+			OnActionStart: func(_, _ int, act models.SyncAction) {
+				if act.Kind == models.ActionRecordOnly && act.RelPath == "doc/child.txt" && !edited {
+					edited = true
+					_ = os.WriteFile(childPath, []byte("EDITED"), 0o644)
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !edited {
+		t.Fatal("expected ActionRecordOnly to be scheduled for content-verified pending restore")
+	}
+	if len(res2.Errors) == 0 {
+		t.Fatal("expected ActionRecordOnly to fail when file changed before execution")
+	}
+	pending, err := st.GetPendingRestores()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pending["doc/child.txt"]; !ok {
+		t.Fatalf("expected doc/child.txt to remain in pending_restore after concurrent edit, got %+v", pending)
+	}
+
+	// Next sync must reconcile the edit instead of planning zero actions!
+	res3, err := eng.RunSync(context.Background(), engine.SyncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res3.Conflicts) != 1 || res3.Conflicts[0].OriginalPath != "doc/child.txt" {
+		t.Fatalf("expected next sync to reconcile edited pending restore, got conflicts=%+v actions=%+v", res3.Conflicts, res3.ActionsPlanned)
+	}
+}
+
+func TestFailedFolderCacheInvalidationDoesNotPersistDirtyFingerprint(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("work", 1, 5)
+	rem.addFile("work/existing.txt", []byte("hello"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a local symlink blocking a new untracked remote child, and inject a folder_cache DELETE failure.
+	target := filepath.Join(tmp, "ext.txt")
+	_ = os.WriteFile(target, []byte("ext"), 0o644)
+	if err := os.Symlink(target, filepath.Join(localDir, "work", "new.txt")); err != nil {
+		t.Fatal(err)
+	}
+	rem.addFolder("work", 2, 15)
+	rem.addFile("work/new.txt", []byte("from-cloud"))
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.Exec(`CREATE TRIGGER fail_fc_del BEFORE DELETE ON folder_cache BEGIN SELECT RAISE(ABORT, 'injected folder_cache delete failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{FullScan: true}); err == nil {
+		t.Fatal("expected RunSync to fail when folder_cache invalidation fails")
+	}
+	fc, err := st.GetFolderCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp, ok := fc["work"]; ok && fp.FileCount != nil && *fp.FileCount == 2 {
+		t.Fatalf("dirty folder fingerprint (FileCount=2) was persisted despite failed invalidation: %+v", fp)
+	}
+}
+
+func TestIgnoredAndUnrelatedLocalSymlinksPreserveFolderCache(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFolder("docs", 1, 5)
+	rem.addFile("docs/note.txt", []byte("hello"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add an ignored symlink (node_modules) and an unrelated symlink with no remote counterpart.
+	extDir := filepath.Join(tmp, "ext-nm")
+	_ = os.MkdirAll(extDir, 0o755)
+	if err := os.Symlink(extDir, filepath.Join(localDir, "docs", "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	extFile := filepath.Join(tmp, "ext-file.txt")
+	_ = os.WriteFile(extFile, []byte("local-only"), 0o644)
+	if err := os.Symlink(extFile, filepath.Join(localDir, "docs", "local-only-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	for run := 1; run <= 2; run++ {
+		if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+			t.Fatalf("run %d failed: %v", run, err)
+		}
+		fc, err := st.GetFolderCache()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, cached := fc["docs"]; !cached {
+			t.Fatalf("run %d: unchanged folder 'docs' was falsely invalidated by ignored/unrelated symlink!", run)
+		}
 	}
 }

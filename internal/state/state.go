@@ -502,12 +502,8 @@ func (s *Store) ClearFolderCache() error {
 	return err
 }
 
-// InvalidateFolderCache removes specific folders and all their ancestor folders from folder_cache.
-func (s *Store) InvalidateFolderCache(relPaths map[string]struct{}) error {
-	if len(relPaths) == 0 {
-		return nil
-	}
-	toDelete := make(map[string]struct{})
+func expandAncestorPaths(relPaths map[string]struct{}) map[string]struct{} {
+	expanded := make(map[string]struct{})
 	for rel := range relPaths {
 		trimmed := strings.Trim(rel, "/")
 		if trimmed == "" {
@@ -515,9 +511,98 @@ func (s *Store) InvalidateFolderCache(relPaths map[string]struct{}) error {
 		}
 		parts := strings.Split(trimmed, "/")
 		for i := 1; i <= len(parts); i++ {
-			toDelete[strings.Join(parts[:i], "/")] = struct{}{}
+			expanded[strings.Join(parts[:i], "/")] = struct{}{}
 		}
 	}
+	return expanded
+}
+
+// UpdateFolderCache atomically saves non-dirty folder fingerprints and deletes all dirty
+// paths (and their ancestor folders) from folder_cache in a single SQLite transaction.
+func (s *Store) UpdateFolderCache(fps []FolderFingerprint, invalidate map[string]struct{}) error {
+	dirty := expandAncestorPaths(invalidate)
+	var clean []FolderFingerprint
+	for _, fp := range fps {
+		if _, isDirty := dirty[strings.Trim(fp.RelPath, "/")]; !isDirty {
+			clean = append(clean, fp)
+		}
+	}
+	if len(clean) == 0 && len(dirty) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(clean) > 0 {
+		stmt, err := tx.Prepare(`
+			INSERT INTO folder_cache (
+				rel_path, drivewsid, etag, direct_children_count,
+				file_count, asset_quota, cached_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(rel_path) DO UPDATE SET
+				drivewsid=excluded.drivewsid,
+				etag=excluded.etag,
+				direct_children_count=excluded.direct_children_count,
+				file_count=excluded.file_count,
+				asset_quota=excluded.asset_quota,
+				cached_at=excluded.cached_at
+		`)
+		if err != nil {
+			return err
+		}
+		now := nowFloat()
+		for _, fp := range clean {
+			ts := fp.CachedAt
+			if ts == 0 {
+				ts = now
+			}
+			if _, err := stmt.Exec(
+				fp.RelPath,
+				fp.DrivewsID,
+				ptrToNullStr(fp.ETag),
+				ptrToNullInt(fp.DirectChildrenCount),
+				ptrToNullInt(fp.FileCount),
+				ptrToNullInt64(fp.AssetQuota),
+				ts,
+			); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+		}
+		if err := stmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	if len(dirty) > 0 {
+		delStmt, err := tx.Prepare("DELETE FROM folder_cache WHERE rel_path = ?")
+		if err != nil {
+			return err
+		}
+		for p := range dirty {
+			if _, err := delStmt.Exec(p); err != nil {
+				_ = delStmt.Close()
+				return err
+			}
+		}
+		if err := delStmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+// InvalidateFolderCache removes specific folders and all their ancestor folders from folder_cache.
+func (s *Store) InvalidateFolderCache(relPaths map[string]struct{}) error {
+	if len(relPaths) == 0 {
+		return nil
+	}
+	toDelete := expandAncestorPaths(relPaths)
 	if len(toDelete) == 0 {
 		return nil
 	}

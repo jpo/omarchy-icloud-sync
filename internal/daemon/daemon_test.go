@@ -306,3 +306,102 @@ func TestDaemonPartialFailureRecordsSingleRunWithCompletedTransfers(t *testing.T
 		t.Fatalf("expected failure message to include subtree error, got %q", last.Message)
 	}
 }
+
+type daemonTransferErrorRemote struct {
+	downloadErr error
+	calls       *atomic.Int32
+}
+
+func (r daemonTransferErrorRemote) ListTree(context.Context, *ignore.PathFilter, engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	et1 := "e1"
+	et2 := "e2"
+	return map[string]models.RemoteItem{
+		"a.txt": {RelPath: "a.txt", ItemType: models.ItemTypeFile, RemoteID: "f1", DrivewsID: "FILE::1", ETag: &et1, Size: 3, Mtime: 1700000000},
+		"b.txt": {RelPath: "b.txt", ItemType: models.ItemTypeFile, RemoteID: "f2", DrivewsID: "FILE::2", ETag: &et2, Size: 3, Mtime: 1700000000},
+	}, nil
+}
+
+func (r daemonTransferErrorRemote) DownloadFile(context.Context, models.RemoteItem, string) error {
+	r.calls.Add(1)
+	return r.downloadErr
+}
+
+func (r daemonTransferErrorRemote) UploadFile(context.Context, string, string, *models.RemoteItem) (models.RemoteItem, error) {
+	return models.RemoteItem{}, errors.New("unused")
+}
+
+func (r daemonTransferErrorRemote) Mkdir(context.Context, string) (models.RemoteItem, error) {
+	return models.RemoteItem{}, errors.New("unused")
+}
+
+func (r daemonTransferErrorRemote) Delete(context.Context, models.RemoteItem, bool) error {
+	return errors.New("unused")
+}
+
+func TestDaemonTransferAuthAndRateLimitErrorsStopTransfersAndBackoff(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus string
+	}{
+		{
+			name:       "auth_required",
+			err:        &models.AuthRequiredError{Msg: "session expired mid-transfer"},
+			wantStatus: "auth_required",
+		},
+		{
+			name:       "rate_limited",
+			err:        &models.RateLimitError{Msg: "HTTP 429 during download"},
+			wantStatus: "error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cfg := config.DefaultConfig()
+			cfg.LocalDir = filepath.Join(tmp, "iCloud")
+			cfg.PollIntervalSeconds = 30
+			cfg.TransferWorkers = 1
+			cfg.NotifyOnAuthRequired = false
+			cfg.NotifyOnError = false
+
+			dbPath := filepath.Join(tmp, "state.db")
+			lockPath := filepath.Join(tmp, "sync.lock")
+			var calls atomic.Int32
+
+			d := daemon.New(cfg, daemon.Options{
+				StateDBPath: dbPath,
+				LockPath:    lockPath,
+				Notifier:    notify.New("icloud-sync", time.Hour),
+				RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+					return daemonTransferErrorRemote{downloadErr: tc.err, calls: &calls}, nil
+				},
+			})
+
+			ok, backoff := d.RunOnce(context.Background())
+			if ok {
+				t.Fatalf("expected RunOnce to return false on %s", tc.name)
+			}
+			if got := calls.Load(); got != 1 {
+				t.Fatalf("expected transfer loop to stop after first %s error, got %d download attempts", tc.name, got)
+			}
+			if backoff < 900*time.Second {
+				t.Fatalf("expected backoff >= 900s on %s, got %v", tc.name, backoff)
+			}
+
+			st, err := state.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			last, err := st.GetLastRun()
+			if err != nil || last == nil {
+				t.Fatalf("GetLastRun failed: last=%v err=%v", last, err)
+			}
+			if last.Status != tc.wantStatus {
+				t.Fatalf("last run status = %q, want %q (msg=%q)", last.Status, tc.wantStatus, last.Message)
+			}
+		})
+	}
+}

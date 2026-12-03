@@ -385,12 +385,13 @@ func PlanSync(
 				if !rChanged && base.LocalSHA256 != nil && *base.LocalSHA256 != "" && opts.HashFn != nil {
 					if digest, err := opts.HashFn(local); err == nil && digest == *base.LocalSHA256 {
 						actions = append(actions, models.SyncAction{
-							Kind:       models.ActionRecordOnly,
-							RelPath:    relPath,
-							ItemType:   models.ItemTypeFile,
-							Reason:     "clearing pending restore for content-verified local file",
-							LocalItem:  local,
-							RemoteItem: remote,
+							Kind:                models.ActionRecordOnly,
+							RelPath:             relPath,
+							ItemType:            models.ItemTypeFile,
+							Reason:              "clearing pending restore for content-verified local file",
+							LocalItem:           local,
+							RemoteItem:          remote,
+							ExpectedLocalSHA256: digest,
 						})
 						continue
 					}

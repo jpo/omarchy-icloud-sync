@@ -131,3 +131,34 @@ func TestPathFilterUTF8AndInvalidBracketDoesNotPanic(t *testing.T) {
 		t.Error("malformed range [z-a] should fall back to literal match")
 	}
 }
+
+func TestRecursiveGlobPrefixPatternsMatchWildcards(t *testing.T) {
+	f := ignore.New([]string{"private-*/**", "docs/secret-*/**", "build-?/**"}, nil)
+
+	mustIgnore := []string{
+		"private-team",
+		"private-team/notes.txt",
+		"nested/private-team/deep/file.txt",
+		"docs/secret-alpha",
+		"docs/secret-alpha/plan.md",
+		"docs/secret-alpha/sub/key.txt",
+		"build-1/out.bin",
+		"sub/build-a/out.bin",
+	}
+	for _, p := range mustIgnore {
+		if !f.IsIgnored(p) {
+			t.Errorf("expected %q to be ignored", p)
+		}
+	}
+
+	mustAllow := []string{
+		"public/notes.txt",
+		"other/secret-alpha/plan.md",
+		"build-12/out.bin",
+	}
+	for _, p := range mustAllow {
+		if f.IsIgnored(p) {
+			t.Errorf("expected %q NOT to be ignored", p)
+		}
+	}
+}

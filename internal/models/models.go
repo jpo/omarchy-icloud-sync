@@ -95,12 +95,13 @@ const (
 
 // SyncAction is a single planned synchronization operation.
 type SyncAction struct {
-	Kind       ActionKind
-	RelPath    string
-	ItemType   ItemType
-	Reason     string
-	LocalItem  *LocalItem
-	RemoteItem *RemoteItem
+	Kind                ActionKind
+	RelPath             string
+	ItemType            ItemType
+	Reason              string
+	LocalItem           *LocalItem
+	RemoteItem          *RemoteItem
+	ExpectedLocalSHA256 string
 }
 
 // ConflictRecord records a keep-both conflict pair.
