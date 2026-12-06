@@ -31,7 +31,7 @@ import (
 )
 
 // Version is set at build time via -ldflags "-X github.com/jpo/omarchy-icloud-sync/internal/cli.Version=...".
-var Version = "0.3.1-dev"
+var Version = "0.3.2-dev"
 
 // ExitError carries a specific process exit code.
 type ExitError struct {

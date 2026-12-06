@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jpo.icloud-sync",
   "name": "iCloud Drive",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "jpo",
   "license": "MIT",
   "description": "iCloud Drive sync status, recent synced files, and daemon logs in the Omarchy bar.",
