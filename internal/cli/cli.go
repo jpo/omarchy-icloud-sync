@@ -2,12 +2,14 @@ package cli
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	"github.com/jpo/icloud-sync/internal/icloud"
 	"github.com/jpo/icloud-sync/internal/models"
 	"github.com/jpo/icloud-sync/internal/state"
+	"github.com/jpo/icloud-sync/internal/statusfile"
 	"github.com/jpo/icloud-sync/internal/systemd"
 )
 
@@ -179,6 +182,7 @@ func NewRootCmd() *cobra.Command {
 		newSyncCmd(),
 		newDaemonCmd(),
 		newStatusCmd(),
+		newActivityCmd(),
 		newServiceCmd(),
 	)
 
@@ -899,6 +903,26 @@ func newSyncCmd() *cobra.Command {
 			}
 
 			eng := engine.New(cfg, store, adapter)
+			statusPath := config.GetStatusPath()
+			writeManualStatus := func(st, phase, progressText, lastErr string) {
+				if dryRun {
+					return
+				}
+				files, folders, _ := store.CountItems()
+				lastRun, _ := store.GetLastRun()
+				_ = statusfile.Write(statusPath, statusfile.LiveStatus{
+					State:          st,
+					Phase:          phase,
+					Progress:       progressText,
+					AppleID:        cfg.AppleID,
+					LocalDir:       cfg.LocalDir,
+					TrackedFiles:   files,
+					TrackedFolders: folders,
+					LastError:      lastErr,
+					LastRun:        lastRun,
+				})
+			}
+			writeManualStatus("syncing", "scan_local", "Manual sync running…", "")
 			result, err := eng.RunSync(cmd.Context(), engine.SyncOptions{
 				DryRun:     dryRun,
 				FullScan:   fullScan,
@@ -907,7 +931,19 @@ func newSyncCmd() *cobra.Command {
 			})
 			clearLine()
 			if err != nil {
+				if errors.Is(err, models.ErrAuthRequired) {
+					writeManualStatus("auth_required", "", "", err.Error())
+				} else {
+					writeManualStatus("error", "", "", err.Error())
+				}
 				return err
+			}
+			if !dryRun {
+				if len(result.Errors) > 0 {
+					writeManualStatus("error", "", "", fmt.Sprintf("%d item(s) failed to sync", len(result.Errors)))
+				} else {
+					writeManualStatus("idle", "", "", "")
+				}
 			}
 
 			if dryRun {
@@ -986,100 +1022,331 @@ func newDaemonCmd() *cobra.Command {
 	return cmd
 }
 
+// SyncedFileSummary describes a recently synced tracked file for CLI/UI consumers.
+type SyncedFileSummary struct {
+	RelPath      string  `json:"rel_path"`
+	Name         string  `json:"name"`
+	Folder       string  `json:"folder,omitempty"`
+	LocalPath    string  `json:"local_path,omitempty"`
+	Size         int64   `json:"size"`
+	ModifiedAt   float64 `json:"modified_at"`
+	LastSyncedAt float64 `json:"last_synced_at"`
+}
+
+// StatusReport is the structured payload emitted by `icloud-sync status --json`.
+type StatusReport struct {
+	Configured        bool                   `json:"configured"`
+	ConfigPath        string                 `json:"config_path"`
+	ConfigError       string                 `json:"config_error,omitempty"`
+	AppleID           string                 `json:"apple_id,omitempty"`
+	LocalDir          string                 `json:"local_dir,omitempty"`
+	IncludeFolders    []string               `json:"include_folders,omitempty"`
+	ConflictPolicy    string                 `json:"conflict_policy,omitempty"`
+	DeletePolicy      string                 `json:"delete_policy,omitempty"`
+	PollIntervalSec   int                    `json:"poll_interval_seconds,omitempty"`
+	DebounceSec       int                    `json:"debounce_seconds,omitempty"`
+	PasswordRef       string                 `json:"password_ref,omitempty"`
+	OnePasswordReady  bool                   `json:"onepassword_ready"`
+	SessionPresent    bool                   `json:"session_present"`
+	ServiceState      string                 `json:"service_state"`
+	AuthLastRefreshAt *float64               `json:"auth_last_refresh_at,omitempty"`
+	AuthAgeDays       *int                   `json:"auth_age_days,omitempty"`
+	AuthDaysRemaining *int                   `json:"auth_days_remaining,omitempty"`
+	AuthExpiringSoon  bool                   `json:"auth_expiring_soon"`
+	TrackedFiles      int                    `json:"tracked_files"`
+	TrackedFolders    int                    `json:"tracked_folders"`
+	StatusFilePath    string                 `json:"status_file_path"`
+	Live              *statusfile.LiveStatus `json:"live,omitempty"`
+	LastRun           *state.SyncRunInfo     `json:"last_run,omitempty"`
+	RecentRuns        []state.SyncRunInfo    `json:"recent_runs"`
+	RecentEvents      []state.SyncEvent      `json:"recent_events"`
+	RecentFiles       []SyncedFileSummary    `json:"recent_files"`
+}
+
+// ActivityReport is the structured payload emitted by `icloud-sync activity --json`.
+type ActivityReport struct {
+	LocalDir     string              `json:"local_dir,omitempty"`
+	RecentEvents []state.SyncEvent   `json:"recent_events"`
+	RecentFiles  []SyncedFileSummary `json:"recent_files"`
+	RecentRuns   []state.SyncRunInfo `json:"recent_runs"`
+}
+
+func summarizeSyncedFiles(records []state.SyncRecord, localDir string) []SyncedFileSummary {
+	out := make([]SyncedFileSummary, 0, len(records))
+	for _, rec := range records {
+		rel := strings.TrimPrefix(rec.RelPath, "/")
+		dir := path.Dir(rel)
+		if dir == "." {
+			dir = ""
+		}
+		var size int64
+		if rec.LocalSize != nil {
+			size = *rec.LocalSize
+		} else if rec.RemoteSize != nil {
+			size = *rec.RemoteSize
+		}
+		modified := rec.LastSyncedAt
+		if rec.LocalMtime != nil && *rec.LocalMtime > 0 {
+			modified = *rec.LocalMtime
+		} else if rec.RemoteMtime != nil && *rec.RemoteMtime > 0 {
+			modified = *rec.RemoteMtime
+		}
+		localPath := ""
+		if localDir != "" && rel != "" {
+			localPath = filepath.Join(localDir, filepath.FromSlash(rel))
+		}
+		out = append(out, SyncedFileSummary{
+			RelPath:      rel,
+			Name:         path.Base(rel),
+			Folder:       dir,
+			LocalPath:    localPath,
+			Size:         size,
+			ModifiedAt:   modified,
+			LastSyncedAt: rec.LastSyncedAt,
+		})
+	}
+	return out
+}
+
+func buildStatusReport(configPath string, limit int) StatusReport {
+	cfgPath := configPath
+	if cfgPath == "" {
+		cfgPath = config.GetConfigPath()
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	report := StatusReport{
+		ConfigPath:     cfgPath,
+		SessionPresent: icloud.HasCachedSession(""),
+		ServiceState:   systemd.GetServiceState(),
+		StatusFilePath: config.GetStatusPath(),
+		RecentRuns:     []state.SyncRunInfo{},
+		RecentEvents:   []state.SyncEvent{},
+		RecentFiles:    []SyncedFileSummary{},
+	}
+
+	if _, err := os.Stat(cfgPath); err == nil {
+		if cfg, err := config.Load(cfgPath); err == nil {
+			report.Configured = true
+			report.AppleID = cfg.AppleID
+			report.LocalDir = cfg.LocalDir
+			report.IncludeFolders = cfg.IncludeFolders
+			report.ConflictPolicy = string(cfg.ConflictPolicy)
+			report.DeletePolicy = string(cfg.DeletePolicy)
+			report.PollIntervalSec = cfg.PollIntervalSeconds
+			report.DebounceSec = cfg.DebounceSeconds
+			report.PasswordRef = cfg.PasswordRef
+			if cfg.PasswordRef != "" {
+				report.OnePasswordReady = icloud.Is1PasswordAvailable()
+			}
+		} else {
+			report.ConfigError = err.Error()
+		}
+	}
+
+	if live, err := statusfile.Read(report.StatusFilePath); err == nil && live != nil {
+		report.Live = statusfile.Normalize(live)
+	}
+
+	dbPath := config.GetStateDBPath()
+	if _, err := os.Stat(dbPath); err == nil {
+		if store, err := state.Open(dbPath); err == nil {
+			files, folders, _ := store.CountItems()
+			lastRun, _ := store.GetLastRun()
+			lastAuth, _ := store.GetLastAuthTime()
+			runs, _ := store.ListRecentRuns(10)
+			events, _ := store.ListRecentEvents(limit)
+			recentFiles, _ := store.ListRecentFiles(limit)
+			_ = store.Close()
+
+			report.TrackedFiles = files
+			report.TrackedFolders = folders
+			report.LastRun = lastRun
+			if runs != nil {
+				report.RecentRuns = runs
+			}
+			if events != nil {
+				report.RecentEvents = events
+			}
+			report.RecentFiles = summarizeSyncedFiles(recentFiles, report.LocalDir)
+
+			if lastAuth != nil {
+				report.AuthLastRefreshAt = lastAuth
+				ageDays := int((float64(time.Now().Unix()) - *lastAuth) / 86400)
+				if ageDays < 0 {
+					ageDays = 0
+				}
+				remaining := 30 - ageDays
+				if remaining < 0 {
+					remaining = 0
+				}
+				report.AuthAgeDays = &ageDays
+				report.AuthDaysRemaining = &remaining
+				report.AuthExpiringSoon = ageDays >= 25
+			}
+		}
+	}
+
+	return report
+}
+
+func writeJSON(out io.Writer, v any) error {
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
 func newStatusCmd() *cobra.Command {
-	var configPath string
+	var (
+		configPath string
+		asJSON     bool
+		limit      int
+	)
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show configuration, auth state, baseline stats, last sync, and service state.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfgPath := configPath
-			if cfgPath == "" {
-				cfgPath = config.GetConfigPath()
-			}
 			out := cmd.OutOrStdout()
+			report := buildStatusReport(configPath, limit)
+			if asJSON {
+				return writeJSON(out, report)
+			}
+
 			fmt.Fprintln(out, "icloud-sync Status")
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintf(tw, "Config path\t%s\n", cfgPath)
+			fmt.Fprintf(tw, "Config path\t%s\n", report.ConfigPath)
 
-			if _, err := os.Stat(cfgPath); err == nil {
-				if cfg, err := config.Load(cfgPath); err == nil {
-					appleID := cfg.AppleID
-					if appleID == "" {
-						appleID = "(not set)"
-					}
-					fmt.Fprintf(tw, "Apple ID\t%s\n", appleID)
-					fmt.Fprintf(tw, "Local directory\t%s\n", cfg.LocalDir)
-					inc := "(all)"
-					if len(cfg.IncludeFolders) > 0 {
-						inc = strings.Join(cfg.IncludeFolders, ", ")
-					}
-					fmt.Fprintf(tw, "Include folders\t%s\n", inc)
-					fmt.Fprintf(tw, "Policies\tconflict=%s, delete=%s\n", cfg.ConflictPolicy, cfg.DeletePolicy)
-					fmt.Fprintf(tw, "Intervals\tpoll=%ds, debounce=%ds\n", cfg.PollIntervalSeconds, cfg.DebounceSeconds)
-					if cfg.PasswordRef != "" {
-						opState := "op CLI not found"
-						if icloud.Is1PasswordAvailable() {
-							opState = "op CLI ready"
-						}
-						fmt.Fprintf(tw, "1Password secret\t%s (%s)\n", cfg.PasswordRef, opState)
-					} else {
-						fmt.Fprintf(tw, "Password source\tprompt on login/reauth\n")
-					}
-				} else {
-					fmt.Fprintf(tw, "Config status\tinvalid (%v)\n", err)
+			if report.Configured {
+				appleID := report.AppleID
+				if appleID == "" {
+					appleID = "(not set)"
 				}
+				fmt.Fprintf(tw, "Apple ID\t%s\n", appleID)
+				fmt.Fprintf(tw, "Local directory\t%s\n", report.LocalDir)
+				inc := "(all)"
+				if len(report.IncludeFolders) > 0 {
+					inc = strings.Join(report.IncludeFolders, ", ")
+				}
+				fmt.Fprintf(tw, "Include folders\t%s\n", inc)
+				fmt.Fprintf(tw, "Policies\tconflict=%s, delete=%s\n", report.ConflictPolicy, report.DeletePolicy)
+				fmt.Fprintf(tw, "Intervals\tpoll=%ds, debounce=%ds\n", report.PollIntervalSec, report.DebounceSec)
+				if report.PasswordRef != "" {
+					opState := "op CLI not found"
+					if report.OnePasswordReady {
+						opState = "op CLI ready"
+					}
+					fmt.Fprintf(tw, "1Password secret\t%s (%s)\n", report.PasswordRef, opState)
+				} else {
+					fmt.Fprintf(tw, "Password source\tprompt on login/reauth\n")
+				}
+			} else if report.ConfigError != "" {
+				fmt.Fprintf(tw, "Config status\tinvalid (%s)\n", sanitizeTerminal(report.ConfigError))
 			} else {
 				fmt.Fprintf(tw, "Config status\tnot initialized (run 'icloud-sync init')\n")
 			}
 
 			sessState := "none"
-			if icloud.HasCachedSession("") {
+			if report.SessionPresent {
 				sessState = "present"
 			}
 			fmt.Fprintf(tw, "Cached 2FA session\t%s\n", sessState)
-			fmt.Fprintf(tw, "systemd user service\t%s\n", systemd.GetServiceState())
-
-			dbPath := config.GetStateDBPath()
-			if _, err := os.Stat(dbPath); err == nil {
-				if store, err := state.Open(dbPath); err == nil {
-					files, folders, _ := store.CountItems()
-					lastRun, _ := store.GetLastRun()
-					lastAuth, _ := store.GetLastAuthTime()
-					_ = store.Close()
-
-					if lastAuth != nil {
-						ageDays := int((float64(time.Now().Unix()) - *lastAuth) / 86400)
-						if ageDays < 0 {
-							ageDays = 0
-						}
-						remaining := 30 - ageDays
-						if remaining < 0 {
-							remaining = 0
-						}
-						authText := fmt.Sprintf("%s (%dd ago; ~%dd left)", formatTS(*lastAuth), ageDays, remaining)
-						if ageDays >= 25 {
-							authText += " — run 'icloud-sync reauth' soon"
-						}
-						fmt.Fprintf(tw, "Last auth refresh\t%s\n", authText)
-					}
-					fmt.Fprintf(tw, "Tracked items\t%d files, %d folders\n", files, folders)
-					if lastRun != nil {
-						fmt.Fprintf(tw, "Last sync\t%s at %s (up=%d, down=%d, conflicts=%d, errors=%d)\n",
-							lastRun.Status, formatTS(lastRun.FinishedAt),
-							lastRun.Uploaded, lastRun.Downloaded, lastRun.Conflicts, lastRun.Errors)
-						if lastRun.Message != "" {
-							fmt.Fprintf(tw, "Last message\t%s\n", sanitizeTerminal(lastRun.Message))
-						}
-					}
+			fmt.Fprintf(tw, "systemd user service\t%s\n", report.ServiceState)
+			if report.Live != nil && report.Live.State == "syncing" {
+				liveText := "syncing"
+				if report.Live.Progress != "" {
+					liveText += " — " + sanitizeTerminal(report.Live.Progress)
 				}
+				fmt.Fprintf(tw, "Live state\t%s\n", liveText)
+			}
+
+			if report.AuthLastRefreshAt != nil && report.AuthAgeDays != nil && report.AuthDaysRemaining != nil {
+				authText := fmt.Sprintf("%s (%dd ago; ~%dd left)", formatTS(*report.AuthLastRefreshAt), *report.AuthAgeDays, *report.AuthDaysRemaining)
+				if report.AuthExpiringSoon {
+					authText += " — run 'icloud-sync reauth' soon"
+				}
+				fmt.Fprintf(tw, "Last auth refresh\t%s\n", authText)
+			}
+			if report.TrackedFiles > 0 || report.TrackedFolders > 0 || report.LastRun != nil {
+				fmt.Fprintf(tw, "Tracked items\t%d files, %d folders\n", report.TrackedFiles, report.TrackedFolders)
 			} else {
 				fmt.Fprintf(tw, "Tracked items\t0 (never synced)\n")
+			}
+			if report.LastRun != nil {
+				fmt.Fprintf(tw, "Last sync\t%s at %s (up=%d, down=%d, conflicts=%d, errors=%d)\n",
+					report.LastRun.Status, formatTS(report.LastRun.FinishedAt),
+					report.LastRun.Uploaded, report.LastRun.Downloaded, report.LastRun.Conflicts, report.LastRun.Errors)
+				if report.LastRun.Message != "" {
+					fmt.Fprintf(tw, "Last message\t%s\n", sanitizeTerminal(report.LastRun.Message))
+				}
 			}
 			_ = tw.Flush()
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "config", "", "Custom config path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
+	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum recent files/events included in JSON output")
+	return cmd
+}
+
+func newActivityCmd() *cobra.Command {
+	var (
+		configPath string
+		asJSON     bool
+		limit      int
+	)
+	cmd := &cobra.Command{
+		Use:   "activity",
+		Short: "Show recent sync activity events and recently synced files.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+			report := buildStatusReport(configPath, limit)
+			act := ActivityReport{
+				LocalDir:     report.LocalDir,
+				RecentEvents: report.RecentEvents,
+				RecentFiles:  report.RecentFiles,
+				RecentRuns:   report.RecentRuns,
+			}
+			if asJSON {
+				return writeJSON(out, act)
+			}
+
+			if len(act.RecentEvents) > 0 {
+				fmt.Fprintln(out, "Recent Sync Activity")
+				tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(tw, "TIME\tACTION\tPATH\tDETAIL")
+				for _, ev := range act.RecentEvents {
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+						formatTS(ev.OccurredAt), ev.Action, sanitizeTerminal(ev.RelPath), sanitizeTerminal(ev.Detail))
+				}
+				_ = tw.Flush()
+				return nil
+			}
+
+			if len(act.RecentFiles) > 0 {
+				fmt.Fprintln(out, "Recently Synced Files")
+				tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(tw, "SYNCED\tSIZE\tPATH")
+				for _, f := range act.RecentFiles {
+					fmt.Fprintf(tw, "%s\t%s\t%s\n",
+						formatTS(f.LastSyncedAt), formatSize(f.Size), sanitizeTerminal(f.RelPath))
+				}
+				_ = tw.Flush()
+				return nil
+			}
+
+			fmt.Fprintln(out, "No sync activity recorded yet.")
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", "", "Custom config path")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
+	cmd.Flags().IntVarP(&limit, "limit", "n", 25, "Maximum items to return")
 	return cmd
 }
 
@@ -1145,6 +1412,18 @@ func newServiceCmd() *cobra.Command {
 		}
 	}
 
+	syncNowCmd := &cobra.Command{
+		Use:   "sync-now",
+		Short: "Trigger an immediate sync cycle on the running daemon (SIGUSR1).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if !systemd.SignalServiceSync() {
+				return &ExitError{Code: 1, Err: errors.New("icloud-sync service is not active")}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "Triggered immediate sync.")
+			return nil
+		},
+	}
+
 	statusCmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show systemd --user status for icloud-sync.",
@@ -1158,12 +1437,22 @@ func newServiceCmd() *cobra.Command {
 		},
 	}
 
-	var lines int
-	var follow bool
+	var (
+		lines  int
+		follow bool
+		asJSON bool
+	)
 	logsCmd := &cobra.Command{
 		Use:   "logs",
 		Short: "View journalctl logs for the icloud-sync user service.",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if asJSON {
+				entries, err := systemd.ReadServiceLogs(lines)
+				if err != nil {
+					return err
+				}
+				return writeJSON(cmd.OutOrStdout(), entries)
+			}
 			rc := systemd.TailServiceLogs(lines, follow)
 			if rc != 0 {
 				return &ExitError{Code: rc}
@@ -1173,6 +1462,7 @@ func newServiceCmd() *cobra.Command {
 	}
 	logsCmd.Flags().IntVarP(&lines, "lines", "n", 50, "Number of log lines")
 	logsCmd.Flags().BoolVarP(&follow, "follow", "f", false, "Follow log output")
+	logsCmd.Flags().BoolVar(&asJSON, "json", false, "Emit structured JSON log entries")
 
 	svc.AddCommand(
 		installCmd,
@@ -1180,6 +1470,7 @@ func newServiceCmd() *cobra.Command {
 		makeActionCmd("start", "Start the systemd --user service.", "Service started."),
 		makeActionCmd("stop", "Stop the systemd --user service.", "Service stopped."),
 		makeActionCmd("restart", "Restart the systemd --user service.", "Service restarted."),
+		syncNowCmd,
 		statusCmd,
 		logsCmd,
 	)

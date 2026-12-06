@@ -117,8 +117,26 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync du [PATH]` | Show server-side file counts and storage usage for a remote folder |
 | `icloud-sync sync [--dry-run] [--full]` | Run an incremental two-way sync. `--full` lists remote folders afresh and checks tracked local files against their saved checksums. |
 | `icloud-sync daemon` | Run continuous local watcher + remote polling loop |
-| `icloud-sync status` | Show config, auth session age, tracked items, last sync, and service state |
-| `icloud-sync service install\|uninstall\|start\|stop\|restart\|status\|logs` | Manage the `systemd --user` service |
+| `icloud-sync status [--json]` | Show config, auth session age, tracked items, last sync, live daemon state, and service state |
+| `icloud-sync activity [--json] [-n N]` | Show recent file sync events and recently synced files |
+| `icloud-sync service install\|uninstall\|start\|stop\|restart\|sync-now\|status\|logs [--json]` | Manage the `systemd --user` service, trigger an immediate sync, or view logs |
+
+## Omarchy Bar Plugin
+
+This repository includes a native Omarchy shell bar plugin in [`packaging/omarchy-plugin/`](packaging/omarchy-plugin/) that displays:
+
+- **Live bar indicator**: Up to date, actively syncing, paused, or urgent alert on 2FA expiration / sync error.
+- **Reactive updates**: Watches `~/.local/state/icloud-sync/status.json` via `FileView` so status updates immediately when the daemon or CLI syncs without polling.
+- **Keyboard-driven panel**: Pause/resume daemon toggle, *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
+
+Install the updated binary and plugin, then add it to your bar:
+
+```bash
+make install
+make install-plugin
+omarchy plugin validate ~/.config/omarchy/plugins/jpo.icloud-sync
+omarchy bar put jpo.icloud-sync --section right
+```
 
 ## Security Notes
 

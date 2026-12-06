@@ -33,16 +33,25 @@ type SyncRecord struct {
 
 // SyncRunInfo summarizes a completed sync run.
 type SyncRunInfo struct {
-	StartedAt     float64
-	FinishedAt    float64
-	Status        string // "ok" | "auth_required" | "error"
-	Uploaded      int
-	Downloaded    int
-	DeletedLocal  int
-	DeletedRemote int
-	Conflicts     int
-	Errors        int
-	Message       string
+	StartedAt     float64 `json:"started_at"`
+	FinishedAt    float64 `json:"finished_at"`
+	Status        string  `json:"status"` // "ok" | "auth_required" | "error"
+	Uploaded      int     `json:"uploaded"`
+	Downloaded    int     `json:"downloaded"`
+	DeletedLocal  int     `json:"deleted_local"`
+	DeletedRemote int     `json:"deleted_remote"`
+	Conflicts     int     `json:"conflicts"`
+	Errors        int     `json:"errors"`
+	Message       string  `json:"message,omitempty"`
+}
+
+// SyncEvent records a single file or folder sync activity event.
+type SyncEvent struct {
+	ID         int64   `json:"id"`
+	OccurredAt float64 `json:"occurred_at"`
+	Action     string  `json:"action"` // uploaded | downloaded | deleted_local | deleted_remote | mkdir_local | mkdir_remote | conflict | error
+	RelPath    string  `json:"rel_path"`
+	Detail     string  `json:"detail,omitempty"`
 }
 
 // FolderFingerprint holds server-side folder stats cached for fast incremental skipping.
@@ -103,6 +112,16 @@ CREATE TABLE IF NOT EXISTS folder_cache (
 CREATE TABLE IF NOT EXISTS pending_restore (
     rel_path TEXT PRIMARY KEY
 );
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at REAL NOT NULL,
+    action TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON events(occurred_at DESC, id DESC);
 `
 
 // Store is the SQLite-backed baseline store for 3-way sync state.
@@ -341,6 +360,160 @@ func (s *Store) GetLastRun() (*SyncRunInfo, error) {
 		return nil, err
 	}
 	return &run, nil
+}
+
+// ListRecentRuns returns up to limit most recent sync runs, newest first.
+func (s *Store) ListRecentRuns(limit int) ([]SyncRunInfo, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`
+		SELECT started_at, finished_at, status, uploaded, downloaded,
+		       deleted_local, deleted_remote, conflicts, errors, message
+		FROM runs ORDER BY id DESC LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var runs []SyncRunInfo
+	for rows.Next() {
+		var run SyncRunInfo
+		if err := rows.Scan(
+			&run.StartedAt, &run.FinishedAt, &run.Status,
+			&run.Uploaded, &run.Downloaded, &run.DeletedLocal, &run.DeletedRemote,
+			&run.Conflicts, &run.Errors, &run.Message,
+		); err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
+}
+
+// RecordEvents persists per-file sync activity events and retains the latest 500 events.
+func (s *Store) RecordEvents(events []SyncEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO events (occurred_at, action, rel_path, detail)
+		VALUES (?, ?, ?, ?)
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := nowFloat()
+	for _, ev := range events {
+		ts := ev.OccurredAt
+		if ts == 0 {
+			ts = now
+		}
+		if _, err := stmt.Exec(ts, ev.Action, ev.RelPath, ev.Detail); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 500)"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListRecentEvents returns up to limit most recent sync activity events, newest first.
+func (s *Store) ListRecentEvents(limit int) ([]SyncEvent, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`
+		SELECT id, occurred_at, action, rel_path, detail
+		FROM events
+		ORDER BY occurred_at DESC, id DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SyncEvent
+	for rows.Next() {
+		var ev SyncEvent
+		if err := rows.Scan(&ev.ID, &ev.OccurredAt, &ev.Action, &ev.RelPath, &ev.Detail); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// ListRecentFiles returns up to limit tracked files ordered by most recently synced/modified.
+func (s *Store) ListRecentFiles(limit int) ([]SyncRecord, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`
+		SELECT rel_path, item_type, remote_id, remote_drivewsid, remote_etag,
+		       remote_mtime, remote_size, local_mtime, local_size, local_sha256, last_synced_at
+		FROM items
+		WHERE item_type = 'file'
+		ORDER BY last_synced_at DESC, COALESCE(local_mtime, remote_mtime, 0) DESC, rel_path ASC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SyncRecord
+	for rows.Next() {
+		var (
+			rec            SyncRecord
+			itemType       string
+			remoteID       sql.NullString
+			remoteDriveID  sql.NullString
+			remoteETag     sql.NullString
+			remoteMtime    sql.NullFloat64
+			remoteSize     sql.NullInt64
+			localMtime     sql.NullFloat64
+			localSize      sql.NullInt64
+			localSHA256    sql.NullString
+		)
+		if err := rows.Scan(
+			&rec.RelPath, &itemType, &remoteID, &remoteDriveID, &remoteETag,
+			&remoteMtime, &remoteSize, &localMtime, &localSize, &localSHA256, &rec.LastSyncedAt,
+		); err != nil {
+			return nil, err
+		}
+		rec.ItemType = models.ItemType(itemType)
+		rec.RemoteID = nullStrPtr(remoteID)
+		rec.RemoteDrivewsID = nullStrPtr(remoteDriveID)
+		rec.RemoteETag = nullStrPtr(remoteETag)
+		rec.RemoteMtime = nullFloatPtr(remoteMtime)
+		rec.RemoteSize = nullInt64Ptr(remoteSize)
+		rec.LocalMtime = nullFloatPtr(localMtime)
+		rec.LocalSize = nullInt64Ptr(localSize)
+		rec.LocalSHA256 = nullStrPtr(localSHA256)
+		out = append(out, rec)
+	}
+	return out, rows.Err()
 }
 
 // SetMeta persists a key-value metadata entry.

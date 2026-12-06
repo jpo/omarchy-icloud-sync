@@ -181,3 +181,73 @@ func TestUpsertAndDeleteAtomicallyClearPendingRestoreAndPropagateFailure(t *test
 		t.Fatal("expected failed Delete transaction to roll back items deletion")
 	}
 }
+
+func TestEventsRecentRunsAndRecentFiles(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer st.Close()
+
+	// Insert > 500 events to verify retention cap and ordering.
+	batch := make([]state.SyncEvent, 0, 520)
+	for i := 0; i < 520; i++ {
+		batch = append(batch, state.SyncEvent{
+			OccurredAt: float64(1700000000 + i),
+			Action:     "uploaded",
+			RelPath:    "docs/file.txt",
+			Detail:     "ok",
+		})
+	}
+	if err := st.RecordEvents(batch); err != nil {
+		t.Fatalf("RecordEvents failed: %v", err)
+	}
+	events, err := st.ListRecentEvents(500)
+	if err != nil {
+		t.Fatalf("ListRecentEvents failed: %v", err)
+	}
+	if len(events) != 500 {
+		t.Fatalf("expected retention cap of 500 events, got %d", len(events))
+	}
+	if events[0].OccurredAt != 1700000519 || events[499].OccurredAt != 1700000020 {
+		t.Fatalf("unexpected event ordering: first=%v last=%v", events[0].OccurredAt, events[499].OccurredAt)
+	}
+
+	// Recent runs.
+	for i := 0; i < 3; i++ {
+		if err := st.RecordRun(state.SyncRunInfo{
+			StartedAt:  float64(1700000000 + i*10),
+			FinishedAt: float64(1700000005 + i*10),
+			Status:     "ok",
+			Uploaded:   i + 1,
+		}); err != nil {
+			t.Fatalf("RecordRun failed: %v", err)
+		}
+	}
+	runs, err := st.ListRecentRuns(2)
+	if err != nil {
+		t.Fatalf("ListRecentRuns failed: %v", err)
+	}
+	if len(runs) != 2 || runs[0].Uploaded != 3 || runs[1].Uploaded != 2 {
+		t.Fatalf("unexpected recent runs: %+v", runs)
+	}
+
+	// Recent files excludes folders and sorts by last_synced_at DESC.
+	sz := int64(1234)
+	if err := st.Upsert(state.SyncRecord{RelPath: "Folder", ItemType: models.ItemTypeFolder, LastSyncedAt: 1700000900}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(state.SyncRecord{RelPath: "old.txt", ItemType: models.ItemTypeFile, LocalSize: &sz, LastSyncedAt: 1700000100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(state.SyncRecord{RelPath: "new.txt", ItemType: models.ItemTypeFile, LocalSize: &sz, LastSyncedAt: 1700000500}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := st.ListRecentFiles(10)
+	if err != nil {
+		t.Fatalf("ListRecentFiles failed: %v", err)
+	}
+	if len(files) != 2 || files[0].RelPath != "new.txt" || files[1].RelPath != "old.txt" {
+		t.Fatalf("unexpected recent files: %+v", files)
+	}
+}

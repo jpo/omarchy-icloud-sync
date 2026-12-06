@@ -2834,9 +2834,10 @@ func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, 
 	for _, item := range result.Errors[:limit] {
 		errParts = append(errParts, fmt.Sprintf("%s: %s", item.RelPath, item.Message))
 	}
+	finishedAt := nowUnixFloat()
 	_ = e.State.RecordRun(state.SyncRunInfo{
 		StartedAt:     startedAt,
-		FinishedAt:    nowUnixFloat(),
+		FinishedAt:    finishedAt,
 		Status:        status,
 		Uploaded:      len(result.Uploaded),
 		Downloaded:    len(result.Downloaded),
@@ -2846,4 +2847,48 @@ func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, 
 		Errors:        errCount,
 		Message:       strings.Join(errParts, "; "),
 	})
+
+	events := make([]state.SyncEvent, 0,
+		len(result.Uploaded)+len(result.Downloaded)+
+			len(result.DeletedLocal)+len(result.DeletedRemote)+
+			len(result.MkdirLocal)+len(result.MkdirRemote)+
+			len(result.Conflicts)+len(result.Errors),
+	)
+	for _, p := range result.Uploaded {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "uploaded", RelPath: p})
+	}
+	for _, p := range result.Downloaded {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "downloaded", RelPath: p})
+	}
+	for _, p := range result.DeletedLocal {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "deleted_local", RelPath: p})
+	}
+	for _, p := range result.DeletedRemote {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "deleted_remote", RelPath: p})
+	}
+	for _, p := range result.MkdirLocal {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "mkdir_local", RelPath: p})
+	}
+	for _, p := range result.MkdirRemote {
+		events = append(events, state.SyncEvent{OccurredAt: finishedAt, Action: "mkdir_remote", RelPath: p})
+	}
+	for _, c := range result.Conflicts {
+		events = append(events, state.SyncEvent{
+			OccurredAt: finishedAt,
+			Action:     "conflict",
+			RelPath:    c.OriginalPath,
+			Detail:     c.ConflictCopy,
+		})
+	}
+	for _, item := range result.Errors {
+		events = append(events, state.SyncEvent{
+			OccurredAt: finishedAt,
+			Action:     "error",
+			RelPath:    item.RelPath,
+			Detail:     item.Message,
+		})
+	}
+	if len(events) > 0 {
+		_ = e.State.RecordEvents(events)
+	}
 }

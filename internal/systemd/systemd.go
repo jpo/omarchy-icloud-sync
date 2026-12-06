@@ -1,7 +1,9 @@
 package systemd
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -178,6 +180,121 @@ func SignalServiceSync() bool {
 	}
 	res, err := runSystemctl("kill", "-s", "SIGUSR1", ServiceName)
 	return err == nil && res.ExitCode == 0
+}
+
+// LogEntry represents a single structured log line from systemd's journal.
+type LogEntry struct {
+	Timestamp float64 `json:"timestamp"`
+	Priority  int     `json:"priority"`
+	Level     string  `json:"level"` // debug | info | warn | error
+	Message   string  `json:"message"`
+}
+
+func journalMessageString(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return v
+	case []any:
+		buf := make([]byte, 0, len(v))
+		for _, item := range v {
+			if n, ok := item.(float64); ok && n >= 0 && n <= 255 {
+				buf = append(buf, byte(n))
+			}
+		}
+		return string(buf)
+	default:
+		return ""
+	}
+}
+
+func classifyLogLevel(priority int, msg string) string {
+	if strings.Contains(msg, "level=ERROR") {
+		return "error"
+	}
+	if strings.Contains(msg, "level=WARN") {
+		return "warn"
+	}
+	if strings.Contains(msg, "level=DEBUG") {
+		return "debug"
+	}
+	if strings.Contains(msg, "level=INFO") {
+		return "info"
+	}
+	switch {
+	case priority <= 3:
+		return "error"
+	case priority == 4:
+		return "warn"
+	case priority >= 7:
+		return "debug"
+	default:
+		return "info"
+	}
+}
+
+// ParseJournalJSONLines parses newline-delimited `journalctl -o json` output into LogEntry slices.
+func ParseJournalJSONLines(raw []byte) []LogEntry {
+	entries := make([]LogEntry, 0)
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			continue
+		}
+		msg := strings.TrimSpace(journalMessageString(obj["MESSAGE"]))
+		if msg == "" {
+			continue
+		}
+		var ts float64
+		if rawTS, ok := obj["__REALTIME_TIMESTAMP"].(string); ok {
+			if usec, err := strconv.ParseInt(rawTS, 10, 64); err == nil {
+				ts = float64(usec) / 1e6
+			}
+		}
+		priority := 6
+		if rawPrio, ok := obj["PRIORITY"].(string); ok {
+			if p, err := strconv.Atoi(rawPrio); err == nil {
+				priority = p
+			}
+		}
+		entries = append(entries, LogEntry{
+			Timestamp: ts,
+			Priority:  priority,
+			Level:     classifyLogLevel(priority, msg),
+			Message:   msg,
+		})
+	}
+	return entries
+}
+
+// ReadServiceLogs returns up to lines recent journald log entries for icloud-sync.service.
+func ReadServiceLogs(lines int) ([]LogEntry, error) {
+	if lines <= 0 {
+		lines = 50
+	}
+	if lines > 500 {
+		lines = 500
+	}
+	if _, err := exec.LookPath("journalctl"); err != nil {
+		return nil, fmt.Errorf("journalctl not found: %w", err)
+	}
+	cmd := exec.Command("journalctl", "--user", "-u", ServiceName, "-n", strconv.Itoa(lines), "--no-pager", "-o", "json")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg != "" {
+			return nil, fmt.Errorf("journalctl failed: %s", msg)
+		}
+		return nil, err
+	}
+	return ParseJournalJSONLines(outBuf.Bytes()), nil
 }
 
 // TailServiceLogs streams journalctl logs for the user service to stdout/stderr.

@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "jpo.icloud-sync",
+  "name": "iCloud Drive",
+  "version": "0.2.0",
+  "author": "jpo",
+  "license": "MIT",
+  "description": "iCloud Drive sync status, recent synced files, and daemon logs in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "iCloud Drive",
+    "description": "View iCloud Drive sync status, recent synced files, and service logs.",
+    "category": "Files",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 60,
+      "logLines": 30
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Fallback refresh interval (seconds, 0 disables)",
+        "min": 0,
+        "max": 3600,
+        "step": 10,
+        "defaultValue": 60
+      },
+      {
+        "key": "logLines",
+        "type": "integer",
+        "label": "Recent log lines to show",
+        "min": 10,
+        "max": 100,
+        "step": 5,
+        "defaultValue": 30
+      }
+    ]
+  }
+}

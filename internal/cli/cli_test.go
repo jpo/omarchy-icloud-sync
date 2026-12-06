@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/jpo/icloud-sync/internal/config"
 	"github.com/jpo/icloud-sync/internal/models"
 	"github.com/jpo/icloud-sync/internal/state"
+	"github.com/jpo/icloud-sync/internal/statusfile"
 	"github.com/jpo/icloud-sync/internal/systemd"
 )
 
@@ -156,5 +158,105 @@ func TestSyncCmdExposesRebindRootFlag(t *testing.T) {
 	}
 	if syncCmd.Flags().Lookup("rebind-root") == nil {
 		t.Fatal("expected sync command to expose --rebind-root flag")
+	}
+}
+
+func TestCLIStatusJSONAndActivityJSON(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	localDir := filepath.Join(tmp, "iCloud")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.AppleID = "alice@icloud.com"
+	cfg.LocalDir = localDir
+	if _, err := config.Save(cfg, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := state.Open(config.GetStateDBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sz := int64(4096)
+	mtime := float64(1700000100)
+	if err := st.Upsert(state.SyncRecord{
+		RelPath:      "Documents/report.pdf",
+		ItemType:     models.ItemTypeFile,
+		LocalSize:    &sz,
+		LocalMtime:   &mtime,
+		LastSyncedAt: 1700000200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordRun(state.SyncRunInfo{
+		StartedAt:  1700000190,
+		FinishedAt: 1700000200,
+		Status:     "ok",
+		Uploaded:   1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordEvents([]state.SyncEvent{
+		{OccurredAt: 1700000200, Action: "uploaded", RelPath: "Documents/report.pdf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	if err := statusfile.Write(config.GetStatusPath(), statusfile.LiveStatus{
+		State:          "idle",
+		AppleID:        cfg.AppleID,
+		LocalDir:       localDir,
+		TrackedFiles:   1,
+		TrackedFolders: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var statusBuf bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&statusBuf)
+	cmd.SetArgs([]string{"status", "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("status --json failed: %v", err)
+	}
+
+	var report cli.StatusReport
+	if err := json.Unmarshal(statusBuf.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal status --json failed: %v\n%s", err, statusBuf.String())
+	}
+	if !report.Configured || report.AppleID != "alice@icloud.com" || report.TrackedFiles != 1 {
+		t.Fatalf("unexpected status report: %+v", report)
+	}
+	if report.Live == nil || report.Live.State != "idle" {
+		t.Fatalf("expected live status idle, got %+v", report.Live)
+	}
+	if len(report.RecentEvents) != 1 || report.RecentEvents[0].Action != "uploaded" {
+		t.Fatalf("unexpected recent_events: %+v", report.RecentEvents)
+	}
+	if len(report.RecentFiles) != 1 || report.RecentFiles[0].Name != "report.pdf" || report.RecentFiles[0].Folder != "Documents" {
+		t.Fatalf("unexpected recent_files: %+v", report.RecentFiles)
+	}
+	if report.RecentFiles[0].LocalPath != filepath.Join(localDir, "Documents", "report.pdf") {
+		t.Fatalf("unexpected local_path: %q", report.RecentFiles[0].LocalPath)
+	}
+
+	var actBuf bytes.Buffer
+	cmd = cli.NewRootCmd()
+	cmd.SetOut(&actBuf)
+	cmd.SetArgs([]string{"activity", "--json", "--limit", "10"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("activity --json failed: %v", err)
+	}
+	var act cli.ActivityReport
+	if err := json.Unmarshal(actBuf.Bytes(), &act); err != nil {
+		t.Fatalf("unmarshal activity --json failed: %v", err)
+	}
+	if len(act.RecentEvents) != 1 || len(act.RecentFiles) != 1 || len(act.RecentRuns) != 1 {
+		t.Fatalf("unexpected activity report: %+v", act)
 	}
 }

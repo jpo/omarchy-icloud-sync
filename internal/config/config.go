@@ -119,6 +119,11 @@ func GetLockPath() string {
 	return filepath.Join(GetStateDir(), "sync.lock")
 }
 
+// GetStatusPath returns the path to the reactive live status JSON file.
+func GetStatusPath() string {
+	return filepath.Join(GetStateDir(), "status.json")
+}
+
 // EnsurePrivateDir creates a directory with 0700 permissions and tightens its mode to 0700.
 func EnsurePrivateDir(path string) (string, error) {
 	if err := os.MkdirAll(path, 0o700); err != nil {
