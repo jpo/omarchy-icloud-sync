@@ -1919,107 +1919,6 @@ func (e *Engine) executePlan(
 	return ctx.Err()
 }
 
-// commitDownloadedFile atomically places a downloaded temp file at localPath while preserving
-// any local file created or modified (including same-size, preserved-mtime edits) while the download was in flight.
-func commitDownloadedFile(tmpPath, localPath, localDir, relPath string, expectedLocal *models.LocalItem, expectedSHA string) (*models.ConflictRecord, error) {
-	preserveExisting := func() (*models.ConflictRecord, string, error) {
-		conflictPath := MakeConflictPath(localPath)
-		if err := movePath(localPath, conflictPath); err != nil {
-			return nil, "", err
-		}
-		conflictRel := ""
-		if r, err := filepath.Rel(localDir, conflictPath); err == nil {
-			conflictRel = filepath.ToSlash(r)
-		}
-		return &models.ConflictRecord{OriginalPath: relPath, ConflictCopy: conflictRel}, conflictPath, nil
-	}
-
-	if expectedLocal == nil {
-		if err := movePath(tmpPath, localPath); !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		info, err := os.Lstat(localPath)
-		if err != nil {
-			return nil, err
-		}
-		if !info.IsDir() && !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("refusing to replace a symlink or special file %q", relPath)
-		}
-		rec, conflictPath, err := preserveExisting()
-		if err != nil {
-			return nil, err
-		}
-		if err := movePath(tmpPath, localPath); err != nil {
-			_ = movePath(conflictPath, localPath)
-			return nil, err
-		}
-		return rec, nil
-	}
-
-	// File existed at scan time: re-verify immediately before replacing so an edit during transfer is preserved,
-	// and preserve existing regular-file permission bits (e.g. executable or private modes like 0700) on in-place replacement.
-	var conflictRec *models.ConflictRecord
-	var conflictPath string
-	var existingPerm fs.FileMode
-	var hasExistingPerm bool
-	if info, statErr := os.Lstat(localPath); errors.Is(statErr, os.ErrNotExist) {
-		return nil, movePath(tmpPath, localPath)
-	} else if statErr != nil {
-		return nil, statErr
-	} else {
-		if !info.IsDir() && !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("refusing to replace symlink or special file %q", relPath)
-		}
-		if info.IsDir() {
-			var perr error
-			conflictRec, conflictPath, perr = preserveExisting()
-			if perr != nil {
-				return nil, perr
-			}
-		} else {
-			if info.Mode().IsRegular() {
-				existingPerm = info.Mode().Perm()
-				hasExistingPerm = true
-			}
-			curMtime := float64(info.ModTime().UnixNano()) / 1e9
-			changed := info.Size() != expectedLocal.Size || math.Abs(curMtime-expectedLocal.Mtime) > planner.LocalMtimeToleranceSeconds
-			if !changed && expectedSHA != "" {
-				curSHA, shaErr := ComputeSHA256(localPath)
-				if shaErr != nil {
-					return nil, fmt.Errorf("cannot verify local file checksum before overwriting %q: %w", relPath, shaErr)
-				}
-				if curSHA != expectedSHA {
-					changed = true
-				}
-			}
-			if changed {
-				var perr error
-				conflictRec, conflictPath, perr = preserveExisting()
-				if perr != nil {
-					return nil, perr
-				}
-				hasExistingPerm = false
-			}
-		}
-	}
-	if hasExistingPerm {
-		if err := os.Chmod(tmpPath, existingPerm); err != nil {
-			return nil, fmt.Errorf("failed to preserve permissions on %q: %w", relPath, err)
-		}
-	}
-	if conflictRec != nil {
-		if err := movePath(tmpPath, localPath); err != nil {
-			_ = movePath(conflictPath, localPath)
-			return nil, err
-		}
-		return conflictRec, nil
-	}
-	if err := os.Rename(tmpPath, localPath); err != nil {
-		return nil, err
-	}
-	return conflictRec, nil
-}
-
 var errUploadExceedsMaxSize = errors.New("local upload exceeds max_file_size_mb")
 
 // stageUploadSnapshot opens relPath through a root FD verified against expectedDirID and copies
@@ -2133,14 +2032,14 @@ func (e *Engine) runTransferIO(
 		return transferOutcome{}, err
 	}
 	relPath := action.RelPath
-	localPath, err := safeResolveLocalPath(localDir, relPath)
-	if err != nil {
+	if _, err := safeResolveLocalPath(localDir, relPath); err != nil {
 		return transferOutcome{}, err
 	}
 	if err := checkNoSymlinkComponents(localDir, relPath); err != nil {
 		return transferOutcome{}, err
 	}
 	parentRel := path.Dir(relPath)
+	baseName := path.Base(relPath)
 
 	switch action.Kind {
 	case models.ActionDownload:
@@ -2155,13 +2054,15 @@ func (e *Engine) runTransferIO(
 				},
 			}, nil
 		}
-		if parentRel != "." && parentRel != "" {
-			if err := mkdirAllUnderRoot(localDir, parentRel); err != nil {
-				return transferOutcome{}, err
-			}
+		parentFD, parentSt, err := openVerifiedDirFD(localDir, expectedDirID, parentRel, true)
+		if err != nil {
+			return transferOutcome{}, err
 		}
-		// Capture expected local SHA-256 before downloading so even a same-size, preserved-mtime
-		// edit made between scan and commit (or during transfer) is preserved as a conflict copy.
+		defer unix.Close(parentFD)
+
+		// Capture expected local SHA-256 through the verified parent FD before downloading so even
+		// a same-size, preserved-mtime edit made between scan and commit (or during transfer) is
+		// preserved as a conflict copy.
 		expectedSHA := ""
 		if action.LocalItem != nil {
 			if e.Config.ConflictPolicy != config.ConflictPreferRemote {
@@ -2170,45 +2071,35 @@ func (e *Engine) runTransferIO(
 				}
 			}
 			if expectedSHA == "" {
-				preSHA, shaErr := ComputeSHA256(localPath)
+				preSHA, shaErr := computeSHA256At(parentFD, baseName)
 				if shaErr != nil && !errors.Is(shaErr, os.ErrNotExist) {
 					return transferOutcome{}, fmt.Errorf("cannot verify local file checksum before download for %q: %w", relPath, shaErr)
 				}
 				expectedSHA = preSHA
 			}
 		}
-		tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
-		dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
-		if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return transferOutcome{}, err
-		}
-		if action.RemoteItem.Mtime > 0 {
-			mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
-			_ = os.Chtimes(tmpPath, mt, mt)
-		}
-		// Capture stat and SHA-256 from the staged temp file BEFORE publishing so an immediate
-		// post-publish local edit is never falsely recorded as already synced.
-		stagedSt, err := os.Lstat(tmpPath)
+
+		// Stage the download directly inside the verified parent directory FD (never resolving
+		// localDir paths during download) and capture stat + SHA-256 from the staged FD before publish.
+		tmpFile, tmpName, stagedSt, stagedSHA, err := stageDownloadToDirFD(ctx, e.Remote, *action.RemoteItem, parentFD, maxBytes)
 		if err != nil {
-			_ = os.Remove(tmpPath)
 			return transferOutcome{}, err
 		}
-		stagedSHA, err := ComputeSHA256(tmpPath)
+
+		// Re-verify root identity and that parentRel still resolves through non-symlink components
+		// to the exact same pinned parent directory inode immediately before publication.
+		if err := verifyPinnedDirFD(localDir, expectedDirID, parentRel, parentSt); err != nil {
+			_ = tmpFile.Close()
+			_ = unlinkAt(parentFD, tmpName)
+			return transferOutcome{}, err
+		}
+
+		// Re-check destination AFTER transfer completes using FD-rooted atomic no-clobber placement
+		// so a file created or edited locally during download is preserved as a conflict copy and
+		// publication can never escape the verified sync root.
+		conflictRec, err := commitDownloadedFileAt(parentFD, tmpFile, tmpName, baseName, parentRel, relPath, action.LocalItem, expectedSHA)
 		if err != nil {
-			_ = os.Remove(tmpPath)
-			return transferOutcome{}, err
-		}
-		// Verify root identity again immediately before publishing the downloaded file.
-		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
-			_ = os.Remove(tmpPath)
-			return transferOutcome{}, err
-		}
-		// Re-check destination AFTER transfer completes using atomic no-clobber placement so a
-		// file created or edited locally during download is preserved as a conflict copy.
-		conflictRec, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, action.LocalItem, expectedSHA)
-		if err != nil {
-			_ = os.Remove(tmpPath)
+			_ = unlinkAt(parentFD, tmpName)
 			return transferOutcome{}, err
 		}
 		rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, stagedSt, &stagedSHA)
@@ -2295,31 +2186,46 @@ func (e *Engine) runTransferIO(
 			}, nil
 		}
 
+		parentFD, parentSt, err := openVerifiedDirFD(localDir, expectedDirID, parentRel, true)
+		if err != nil {
+			return transferOutcome{}, err
+		}
+		defer unix.Close(parentFD)
+
 		if action.RemoteItem.ItemType == models.ItemTypeFolder {
 			conflictRel := ""
-			movedPath := ""
-			if info, err := os.Lstat(localPath); err == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
+			movedName := ""
+			if st, statErr := lstatAt(parentFD, baseName); statErr == nil {
+				if statIsSymlink(st) {
 					return transferOutcome{}, fmt.Errorf("refusing to move symlink %q during conflict", relPath)
 				}
-				conflictPath := MakeConflictPath(localPath)
-				if err := movePath(localPath, conflictPath); err != nil {
-					return transferOutcome{}, err
+				rec, conflictName, perr := preserveExistingAt(parentFD, baseName, parentRel, relPath, statIsDir(st))
+				if perr != nil {
+					return transferOutcome{}, perr
 				}
-				movedPath = conflictPath
-				if r, err := filepath.Rel(localDir, conflictPath); err == nil {
-					conflictRel = filepath.ToSlash(r)
-				}
+				movedName = conflictName
+				conflictRel = rec.ConflictCopy
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return transferOutcome{}, statErr
 			}
-			if err := mkdirAllUnderRoot(localDir, relPath); err != nil {
-				if movedPath != "" {
-					_ = movePath(movedPath, localPath)
+			if mkErr := unix.Mkdirat(parentFD, baseName, 0o755); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+				if movedName != "" {
+					_ = moveAtNoReplace(parentFD, movedName, baseName)
 				}
+				return transferOutcome{}, mkErr
+			}
+			if err := verifyPinnedDirFD(localDir, expectedDirID, parentRel, parentSt); err != nil {
 				return transferOutcome{}, err
 			}
-			st, err := os.Lstat(localPath)
-			if err != nil {
-				return transferOutcome{}, err
+			dirFD, openErr := unix.Openat(parentFD, baseName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if openErr != nil {
+				return transferOutcome{}, openErr
+			}
+			dirFile := os.NewFile(uintptr(dirFD), baseName)
+			st, statErr := dirFile.Stat()
+			_ = dirFile.Close()
+			if statErr != nil {
+				return transferOutcome{}, statErr
 			}
 			rec := buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)
 			return transferOutcome{
@@ -2328,71 +2234,65 @@ func (e *Engine) runTransferIO(
 			}, nil
 		}
 
-		// Remote is a file: stage and verify download BEFORE moving localPath aside so a
-		// failed download never leaves localPath absent and causes remote deletion on retry.
-		if parentRel != "." && parentRel != "" {
-			if err := mkdirAllUnderRoot(localDir, parentRel); err != nil {
-				return transferOutcome{}, err
-			}
-		}
-		tmpPath := filepath.Join(filepath.Dir(localPath), ".icloud-sync-tmp-"+uuid.New().String())
-		dlCtx := WithMaxDownloadBytes(ctx, maxBytes)
-		if err := e.Remote.DownloadFile(dlCtx, *action.RemoteItem, tmpPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return transferOutcome{}, err
-		}
-		if action.RemoteItem.Mtime > 0 {
-			mt := time.Unix(0, int64(action.RemoteItem.Mtime*1e9))
-			_ = os.Chtimes(tmpPath, mt, mt)
-		}
-		stagedSt, err := os.Lstat(tmpPath)
+		// Remote is a file: stage and verify download inside the verified parent FD BEFORE
+		// moving baseName aside so a failed download never leaves the local path absent and
+		// publication never escapes the verified sync tree.
+		tmpFile, tmpName, stagedSt, stagedSHA, err := stageDownloadToDirFD(ctx, e.Remote, *action.RemoteItem, parentFD, maxBytes)
 		if err != nil {
-			_ = os.Remove(tmpPath)
-			return transferOutcome{}, err
-		}
-		stagedSHA, err := ComputeSHA256(tmpPath)
-		if err != nil {
-			_ = os.Remove(tmpPath)
 			return transferOutcome{}, err
 		}
 
-		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
-			_ = os.Remove(tmpPath)
+		if err := verifyPinnedDirFD(localDir, expectedDirID, parentRel, parentSt); err != nil {
+			_ = tmpFile.Close()
+			_ = unlinkAt(parentFD, tmpName)
 			return transferOutcome{}, err
 		}
 
 		conflictRel := ""
-		movedPath := ""
-		if info, statErr := os.Lstat(localPath); statErr == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				_ = os.Remove(tmpPath)
+		movedName := ""
+		if st, statErr := lstatAt(parentFD, baseName); statErr == nil {
+			if statIsSymlink(st) {
+				_ = tmpFile.Close()
+				_ = unlinkAt(parentFD, tmpName)
 				return transferOutcome{}, fmt.Errorf("refusing to move symlink %q during conflict", relPath)
 			}
 			// Content-verified deduplication: if local is a regular file with the exact same
 			// SHA-256 as the downloaded remote copy, record the shared baseline without creating
 			// a duplicate .conflict-* copy.
-			if info.Mode().IsRegular() {
-				if localSHA, shaErr := ComputeSHA256(localPath); shaErr == nil && localSHA == stagedSHA {
-					_ = os.Remove(tmpPath)
-					rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, info, &localSHA)
-					return transferOutcome{record: &rec}, nil
+			if statIsRegular(st) {
+				if existingFile, fi, openErr := openRegularAt(parentFD, baseName); openErr == nil {
+					h := sha256.New()
+					_, copyErr := io.Copy(h, existingFile)
+					_ = existingFile.Close()
+					if copyErr == nil {
+						localSHA := hex.EncodeToString(h.Sum(nil))
+						if localSHA == stagedSHA {
+							_ = tmpFile.Close()
+							_ = unlinkAt(parentFD, tmpName)
+							rec := buildRecord(relPath, models.ItemTypeFile, *action.RemoteItem, fi, &localSHA)
+							return transferOutcome{record: &rec}, nil
+						}
+					}
 				}
 			}
-			conflictPath := MakeConflictPath(localPath)
-			if err := movePath(localPath, conflictPath); err != nil {
-				_ = os.Remove(tmpPath)
-				return transferOutcome{}, err
+			rec, conflictName, perr := preserveExistingAt(parentFD, baseName, parentRel, relPath, statIsDir(st))
+			if perr != nil {
+				_ = tmpFile.Close()
+				_ = unlinkAt(parentFD, tmpName)
+				return transferOutcome{}, perr
 			}
-			movedPath = conflictPath
-			if r, err := filepath.Rel(localDir, conflictPath); err == nil {
-				conflictRel = filepath.ToSlash(r)
-			}
+			movedName = conflictName
+			conflictRel = rec.ConflictCopy
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			_ = tmpFile.Close()
+			_ = unlinkAt(parentFD, tmpName)
+			return transferOutcome{}, statErr
 		}
 
-		if _, err := commitDownloadedFile(tmpPath, localPath, localDir, relPath, nil, ""); err != nil {
-			_ = os.Remove(tmpPath)
-			if movedPath != "" {
-				_ = movePath(movedPath, localPath)
+		if _, err := commitDownloadedFileAt(parentFD, tmpFile, tmpName, baseName, parentRel, relPath, nil, ""); err != nil {
+			_ = unlinkAt(parentFD, tmpName)
+			if movedName != "" {
+				_ = moveAtNoReplace(parentFD, movedName, baseName)
 			}
 			return transferOutcome{}, err
 		}
@@ -2406,19 +2306,26 @@ func (e *Engine) runTransferIO(
 		if action.RemoteItem == nil {
 			return transferOutcome{}, fmt.Errorf("missing remote item for record_only %s", relPath)
 		}
-		st, err := os.Lstat(localPath)
+		parentFD, _, err := openVerifiedDirFD(localDir, expectedDirID, parentRel, false)
+		if err != nil {
+			return transferOutcome{}, fmt.Errorf("cannot record_only local item %q: %w", relPath, err)
+		}
+		defer unix.Close(parentFD)
+
+		rawSt, err := lstatAt(parentFD, baseName)
 		if err != nil {
 			return transferOutcome{}, fmt.Errorf("cannot record_only missing local item %q: %w", relPath, err)
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
+		if statIsSymlink(rawSt) {
 			return transferOutcome{}, fmt.Errorf("refusing to record_only symlink %q", relPath)
 		}
-		if (action.ItemType == models.ItemTypeFolder) != st.IsDir() {
+		if (action.ItemType == models.ItemTypeFolder) != statIsDir(rawSt) {
 			return transferOutcome{}, fmt.Errorf("cannot record_only type-mismatched local item %q", relPath)
 		}
+		var st os.FileInfo
 		var shaPtr *string
 		if action.ItemType == models.ItemTypeFile {
-			f, fi, openErr := openRegularNoFollow(localPath)
+			f, fi, openErr := openRegularAt(parentFD, baseName)
 			if openErr != nil {
 				return transferOutcome{}, fmt.Errorf("cannot open local file for record_only %q: %w", relPath, openErr)
 			}
@@ -2434,6 +2341,18 @@ func (e *Engine) runTransferIO(
 			}
 			st = fi
 			shaPtr = &sha
+		} else {
+			dirFD, openErr := unix.Openat(parentFD, baseName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			if openErr != nil {
+				return transferOutcome{}, fmt.Errorf("cannot open local folder for record_only %q: %w", relPath, openErr)
+			}
+			dirFile := os.NewFile(uintptr(dirFD), baseName)
+			fi, statErr := dirFile.Stat()
+			_ = dirFile.Close()
+			if statErr != nil {
+				return transferOutcome{}, fmt.Errorf("cannot stat local folder for record_only %q: %w", relPath, statErr)
+			}
+			st = fi
 		}
 		rec := buildRecord(relPath, action.ItemType, *action.RemoteItem, st, shaPtr)
 		return transferOutcome{record: &rec}, nil
@@ -2495,15 +2414,15 @@ func (e *Engine) executeAction(
 		if action.RemoteItem == nil {
 			return fmt.Errorf("missing remote item for mkdir_local %s", relPath)
 		}
-		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
-			return err
-		}
-		if err := mkdirAllUnderRoot(localDir, relPath); err != nil {
-			return err
-		}
-		st, err := os.Lstat(localPath)
+		dirFD, _, err := openVerifiedDirFD(localDir, expectedDirID, relPath, true)
 		if err != nil {
 			return err
+		}
+		dirFile := os.NewFile(uintptr(dirFD), relPath)
+		st, statErr := dirFile.Stat()
+		_ = dirFile.Close()
+		if statErr != nil {
+			return statErr
 		}
 		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
 			return err

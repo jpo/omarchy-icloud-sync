@@ -774,3 +774,56 @@ func TestAmbiguousRootListingFailsBeforeReconciliation(t *testing.T) {
 		t.Fatal("accepted two cloud items resolving to the same local path")
 	}
 }
+
+var _ engine.FileDownloadBackend = (*DriveAdapter)(nil)
+
+func TestDriveAdapterDownloadToFileStreamsDirectlyIntoFD(t *testing.T) {
+	payload := []byte("hello pinned descriptor")
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "retrieveItemDetailsInFolders"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"drivewsid": cloudDocsRootDriveID,
+					"items": []any{
+						map[string]any{
+							"name":      "pinned",
+							"extension": "txt",
+							"type":      "FILE",
+							"drivewsid": "FILE::pinned",
+							"docwsid":   "doc-pinned",
+							"zone":      "com.apple.CloudDocs",
+							"size":      len(payload),
+						},
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/download/by_id"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data_token": map[string]any{"url": srvURL + "/asset/pinned.txt"},
+			})
+		case strings.HasPrefix(r.URL.Path, "/asset/"):
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	adapter := NewTestDriveAdapter(t, srv, t.TempDir())
+	f, err := os.CreateTemp(t.TempDir(), "staged-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	if err := adapter.DownloadToFile(context.Background(), models.RemoteItem{RelPath: "pinned.txt", ItemType: models.ItemTypeFile}, f); err != nil {
+		t.Fatalf("DownloadToFile failed: %v", err)
+	}
+	got, err := os.ReadFile(f.Name())
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("unexpected DownloadToFile content: got=%q err=%v", string(got), err)
+	}
+}

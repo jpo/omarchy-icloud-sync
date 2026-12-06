@@ -1231,8 +1231,12 @@ func (a *DriveAdapter) bfsScan(
 	return items, nil
 }
 
-// DownloadFile downloads a remote file atomically to destPath.
-func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+// DownloadToFile streams a remote file directly into an already-opened staging file descriptor,
+// avoiding any path resolution inside the caller's sync root.
+func (a *DriveAdapter) DownloadToFile(ctx context.Context, remote models.RemoteItem, dst *os.File) error {
+	if dst == nil {
+		return fmt.Errorf("nil destination file for %s", remote.RelPath)
+	}
 	node := a.getCachedNode(remote.RelPath)
 	if node == nil {
 		var err error
@@ -1245,22 +1249,16 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 		return fmt.Errorf("remote file not found: %s: %w", remote.RelPath, os.ErrNotExist)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return err
-	}
-	tmpPath := filepath.Join(filepath.Dir(destPath), ".icloud-sync-tmp-"+uuid.New().String())
-
 	// Handle 0-byte files directly without issuing extra API calls that Apple rejects with 400/500.
 	sz := optInt64(node.Data["size"])
 	if sz != nil && *sz == 0 {
-		if err := os.WriteFile(tmpPath, nil, 0o644); err != nil {
+		if err := dst.Truncate(0); err != nil {
 			return err
 		}
-		if err := os.Rename(tmpPath, destPath); err != nil {
-			_ = os.Remove(tmpPath)
+		if _, err := dst.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		return nil
+		return dst.Sync()
 	}
 
 	// Always require a valid asset lookup and download when size is omitted or > 0;
@@ -1274,9 +1272,27 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 		if !isPackage && sz != nil {
 			expectedSize = sz
 		}
-		return struct{}{}, a.streamURLToFile(ctx, dlURL, tmpPath, expectedSize)
+		return struct{}{}, a.streamURLToOpenFile(ctx, dlURL, dst, expectedSize)
 	})
+	return err
+}
+
+// DownloadFile downloads a remote file atomically to destPath.
+func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteItem, destPath string) error {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return err
+	}
+	tmpPath := filepath.Join(filepath.Dir(destPath), ".icloud-sync-tmp-"+uuid.New().String())
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o644)
 	if err != nil {
+		return err
+	}
+	if err := a.DownloadToFile(ctx, remote, out); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := out.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -1287,7 +1303,13 @@ func (a *DriveAdapter) DownloadFile(ctx context.Context, remote models.RemoteIte
 	return nil
 }
 
-func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath string, expectedSize *int64) error {
+func (a *DriveAdapter) streamURLToOpenFile(ctx context.Context, dlURL string, out *os.File, expectedSize *int64) error {
+	if err := out.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := out.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	resp, err := a.Client.Session().DoStream(ctx, http.MethodGet, dlURL, RequestOptions{
 		Params:         a.Client.ParamsCopy(),
 		AllowRedirects: true,
@@ -1300,10 +1322,6 @@ func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath strin
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &APIError{StatusCode: resp.StatusCode, Reason: parseErrorReason(body, resp.Status), Body: body}
 	}
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
 	var src io.Reader = resp.Body
 	limit, hasLimit := engine.MaxDownloadBytesFromContext(ctx)
 	if hasLimit {
@@ -1311,30 +1329,22 @@ func (a *DriveAdapter) streamURLToFile(ctx context.Context, dlURL, tmpPath strin
 	}
 	written, err := io.Copy(out, src)
 	if err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmpPath)
+		_ = out.Truncate(0)
 		return err
 	}
 	if hasLimit && written > limit {
-		_ = out.Close()
-		_ = os.Remove(tmpPath)
+		_ = out.Truncate(0)
 		return fmt.Errorf("remote download exceeded max_file_size_mb limit (%d bytes)", limit)
 	}
 	if resp.ContentLength >= 0 && written != resp.ContentLength {
-		_ = out.Close()
-		_ = os.Remove(tmpPath)
+		_ = out.Truncate(0)
 		return fmt.Errorf("short download (%d of %d Content-Length bytes): %w", written, resp.ContentLength, io.ErrUnexpectedEOF)
 	}
 	if expectedSize != nil && *expectedSize > 0 && written != *expectedSize {
-		_ = out.Close()
-		_ = os.Remove(tmpPath)
+		_ = out.Truncate(0)
 		return fmt.Errorf("short download (%d of %d expected remote bytes): %w", written, *expectedSize, io.ErrUnexpectedEOF)
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return out.Sync()
 }
 
 func (a *DriveAdapter) getDownloadURL(ctx context.Context, node *DriveNode) (string, bool, error) {
