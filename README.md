@@ -2,6 +2,8 @@
 
 Two-way **iCloud Drive** sync CLI (`icloud-sync`), `systemd --user` background daemon, and native **Omarchy** shell bar plugin (`jpo.icloud-sync`), written in pure Go (single static binary, no CGO).
 
+![Omarchy iCloud Drive bar panel](docs/panel-screenshot.png)
+
 > **Status: Public Beta (`v0.3.0`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
 
 ## Features
