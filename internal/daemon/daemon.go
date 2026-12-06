@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -35,6 +38,11 @@ type Options struct {
 	Notifier      *notify.Notifier
 }
 
+const (
+	transientNetworkNotifyThreshold = 3
+	transientNetworkBaseRetry       = 10 * time.Second
+)
+
 // SyncDaemon combines recursive inotify watching with periodic remote polling.
 type SyncDaemon struct {
 	Config        config.SyncConfig
@@ -43,11 +51,12 @@ type SyncDaemon struct {
 	RemoteFactory RemoteFactory
 	Notifier      *notify.Notifier
 
-	mu            sync.Mutex
-	dirty         bool
-	lastFSEvent   time.Time
-	forceSync     bool
-	cancelActive  context.CancelFunc
+	mu                       sync.Mutex
+	dirty                    bool
+	lastFSEvent              time.Time
+	forceSync                bool
+	cancelActive             context.CancelFunc
+	consecutiveNetworkErrors int
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -124,6 +133,82 @@ func nowFloat() float64 {
 	return float64(time.Now().UnixNano()) / 1e9
 }
 
+func isTransientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, models.ErrAuthRequired) || errors.Is(err, models.ErrRateLimited) || errors.Is(err, models.ErrICloudSync) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	if errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		if urlErr.Timeout() || errors.Is(urlErr.Err, io.EOF) || errors.Is(urlErr.Err, io.ErrUnexpectedEOF) {
+			return true
+		}
+		if strings.Contains(urlErr.Err.Error(), "timeout awaiting response headers") {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *SyncDaemon) resetNetworkErrors() {
+	d.mu.Lock()
+	d.consecutiveNetworkErrors = 0
+	d.mu.Unlock()
+}
+
+func (d *SyncDaemon) incNetworkErrors() int {
+	d.mu.Lock()
+	d.consecutiveNetworkErrors++
+	n := d.consecutiveNetworkErrors
+	d.mu.Unlock()
+	return n
+}
+
+func transientNetworkBackoff(attempt int, pollInterval time.Duration) time.Duration {
+	maxBackoff := pollInterval
+	if maxBackoff <= 0 || maxBackoff > 1800*time.Second {
+		maxBackoff = 1800 * time.Second
+	}
+	if attempt >= 4 {
+		return maxBackoff
+	}
+	backoff := transientNetworkBaseRetry << (attempt - 1) // 10s, 20s, 40s
+	if pollInterval > 0 && backoff > pollInterval {
+		backoff = pollInterval
+	}
+	if backoff > maxBackoff {
+		backoff = maxBackoff
+	}
+	return backoff
+}
+
 // RunOnce executes a single sync cycle and returns (succeeded, recommendedBackoff).
 func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	startedAt := nowFloat()
@@ -160,6 +245,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 			FullScan: needFull,
 		})
 		if err == nil {
+			d.resetNetworkErrors()
 			slog.Info("sync finished",
 				"uploaded", len(result.Uploaded),
 				"downloaded", len(result.Downloaded),
@@ -198,6 +284,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 
 	if errors.Is(err, models.ErrAuthRequired) {
+		d.resetNetworkErrors()
 		slog.Error("authentication required", "err", err)
 		if !engineRan {
 			_ = store.RecordRun(state.SyncRunInfo{
@@ -224,6 +311,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 
 	if errors.Is(err, models.ErrRateLimited) {
+		d.resetNetworkErrors()
 		slog.Warn("rate limited by Apple", "err", err)
 		if !engineRan {
 			_ = store.RecordRun(state.SyncRunInfo{
@@ -241,6 +329,44 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 		return false, backoff
 	}
 
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		slog.Info("sync cycle canceled", "err", err)
+		return false, pollInterval
+	}
+
+	if isTransientNetworkError(err) {
+		attempts := d.incNetworkErrors()
+		backoff := transientNetworkBackoff(attempts, pollInterval)
+		if !engineRan {
+			_ = store.RecordRun(state.SyncRunInfo{
+				StartedAt:  startedAt,
+				FinishedAt: nowFloat(),
+				Status:     "error",
+				Errors:     1,
+				Message:    err.Error(),
+			})
+		}
+		if attempts < transientNetworkNotifyThreshold {
+			slog.Warn("transient network error during sync; will retry",
+				"attempt", attempts,
+				"retry_in", backoff,
+				"err", err,
+			)
+		} else {
+			slog.Error("sync cycle failed", "consecutive_network_errors", attempts, "err", err)
+			if d.Config.NotifyOnError {
+				d.Notifier.Send(
+					"iCloud Sync Error",
+					err.Error(),
+					notify.UrgencyNormal,
+					"sync_error",
+				)
+			}
+		}
+		return false, backoff
+	}
+
+	d.resetNetworkErrors()
 	slog.Error("sync cycle failed", "err", err)
 	if !engineRan {
 		_ = store.RecordRun(state.SyncRunInfo{

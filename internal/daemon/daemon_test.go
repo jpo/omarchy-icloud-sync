@@ -4,6 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -453,5 +456,167 @@ func TestDaemonSyncsEditsMadeAfterLocalScan(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("in-flight edit did not trigger a follow-up before polling")
+	}
+}
+
+type daemonEmptyRemote struct{}
+
+func (daemonEmptyRemote) ListTree(context.Context, *ignore.PathFilter, engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	return map[string]models.RemoteItem{}, nil
+}
+func (daemonEmptyRemote) DownloadFile(context.Context, models.RemoteItem, string) error {
+	return errors.New("unused")
+}
+func (daemonEmptyRemote) UploadFile(context.Context, string, string, *models.RemoteItem) (models.RemoteItem, error) {
+	return models.RemoteItem{}, errors.New("unused")
+}
+func (daemonEmptyRemote) Mkdir(context.Context, string) (models.RemoteItem, error) {
+	return models.RemoteItem{}, errors.New("unused")
+}
+func (daemonEmptyRemote) Delete(context.Context, models.RemoteItem, bool) error {
+	return errors.New("unused")
+}
+
+func installFakeNotifySend(t *testing.T) string {
+	t.Helper()
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "notifications.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logFile + "\n"
+	if err := os.WriteFile(filepath.Join(binDir, "notify-send"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	return logFile
+}
+
+func countNotificationLines(t *testing.T, logFile string) int {
+	t.Helper()
+	raw, err := os.ReadFile(logFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+func TestDaemonTransientNetworkErrorsRetryFastAndGateNotifications(t *testing.T) {
+	notifyLog := installFakeNotifySend(t)
+
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	cfg.PollIntervalSeconds = 300
+	cfg.NotifyOnError = true
+
+	var nextErr error
+	var useEmptyRemote bool
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: filepath.Join(tmp, "state.db"),
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", 0),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			if useEmptyRemote {
+				return daemonEmptyRemote{}, nil
+			}
+			return nil, nextErr
+		},
+	})
+
+	dnsErr := &url.Error{
+		Op:  "Post",
+		URL: "setup.icloud.com",
+		Err: &net.DNSError{Err: "Temporary failure in name resolution", Name: "setup.icloud.com", IsTemporary: true},
+	}
+	nextErr = dnsErr
+
+	// Attempt 1: short 10s retry, no notification yet.
+	ok, backoff := d.RunOnce(context.Background())
+	if ok || backoff != 10*time.Second {
+		t.Fatalf("attempt 1: ok=%v backoff=%v, want false / 10s", ok, backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 0 {
+		t.Fatalf("attempt 1: expected 0 notifications, got %d", got)
+	}
+
+	// Attempt 2: 20s retry, still no notification.
+	ok, backoff = d.RunOnce(context.Background())
+	if ok || backoff != 20*time.Second {
+		t.Fatalf("attempt 2: ok=%v backoff=%v, want false / 20s", ok, backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 0 {
+		t.Fatalf("attempt 2: expected 0 notifications, got %d", got)
+	}
+
+	// Attempt 3: 40s retry, threshold reached -> 1 notification sent.
+	ok, backoff = d.RunOnce(context.Background())
+	if ok || backoff != 40*time.Second {
+		t.Fatalf("attempt 3: ok=%v backoff=%v, want false / 40s", ok, backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 1 {
+		t.Fatalf("attempt 3: expected 1 notification, got %d", got)
+	}
+
+	// Attempt 4: backs off to full poll interval (300s).
+	ok, backoff = d.RunOnce(context.Background())
+	if ok || backoff != 300*time.Second {
+		t.Fatalf("attempt 4: ok=%v backoff=%v, want false / 300s", ok, backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 2 {
+		t.Fatalf("attempt 4: expected 2 notifications, got %d", got)
+	}
+
+	// Successful sync resets consecutive network error counter.
+	useEmptyRemote = true
+	ok, backoff = d.RunOnce(context.Background())
+	if !ok || backoff != 300*time.Second {
+		t.Fatalf("recovery sync: ok=%v backoff=%v, want true / 300s", ok, backoff)
+	}
+
+	// Subsequent single http2 header timeout starts fresh: 10s retry, no new notification.
+	useEmptyRemote = false
+	nextErr = fmt.Errorf("failed to fetch remote folder Desktop: %w", &url.Error{
+		Op:  "Post",
+		URL: "p102-drivews.icloud.com",
+		Err: errors.New("http2: timeout awaiting response headers"),
+	})
+	ok, backoff = d.RunOnce(context.Background())
+	if ok || backoff != 10*time.Second {
+		t.Fatalf("post-recovery http2 timeout: ok=%v backoff=%v, want false / 10s", ok, backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 2 {
+		t.Fatalf("post-recovery http2 timeout: expected notification count to stay 2, got %d", got)
+	}
+}
+
+func TestDaemonNonTransientErrorNotifiesImmediately(t *testing.T) {
+	notifyLog := installFakeNotifySend(t)
+
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	cfg.PollIntervalSeconds = 300
+	cfg.NotifyOnError = true
+
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: filepath.Join(tmp, "state.db"),
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", 0),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			return nil, fmt.Errorf("%w: local sync root identity changed", models.ErrICloudSync)
+		},
+	})
+
+	ok, backoff := d.RunOnce(context.Background())
+	if ok || backoff != 300*time.Second {
+		t.Fatalf("non-transient error: ok=%v backoff=%v, want false / 300s", ok, backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 1 {
+		t.Fatalf("expected immediate notification for non-transient error, got %d", got)
 	}
 }

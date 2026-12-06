@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 
 	"github.com/jpo/icloud-sync/internal/config"
@@ -3640,5 +3641,108 @@ func TestSessionDirectoryCannotBeUsedAsSyncRoot(t *testing.T) {
 	_, err = engine.New(cfg, st, newFakeRemote()).RunSync(context.Background(), engine.SyncOptions{DryRun: true})
 	if err == nil || !strings.Contains(err.Error(), "private iCloud session directory") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestPersistentRootIdentityUsesStableFSIDAndMigratesLegacyAnonDev(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+
+	rem := newFakeRemote()
+	rem.addFile("important.txt", []byte("cloud-data"))
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DeletePolicy = config.DeleteHard
+	eng := engine.New(cfg, st, rem)
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	fi, err := os.Stat(localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statT := fi.Sys().(*syscall.Stat_t)
+
+	var sfs unix.Statfs_t
+	if err := unix.Statfs(localDir, &sfs); err != nil {
+		t.Fatal(err)
+	}
+	v0, v1 := uint32(sfs.Fsid.Val[0]), uint32(sfs.Fsid.Val[1])
+	if v0 == 0 && v1 == 0 {
+		t.Skip("filesystem does not populate statfs f_fsid")
+	}
+	wantFSID := fmt.Sprintf("fsid:%08x%08x:%d", v0, v1, statT.Ino)
+
+	gotID, ok, err := st.GetMeta("sync_local_dir_id")
+	if err != nil || !ok || gotID != wantFSID {
+		t.Fatalf("sync_local_dir_id = %q (ok=%v err=%v), want %q", gotID, ok, err, wantFSID)
+	}
+
+	// Case 1: Legacy exact dev:ino binding upgrades seamlessly to fsid format.
+	legacyExact := fmt.Sprintf("%d:%d", statT.Dev, statT.Ino)
+	if err := st.SetMeta("sync_local_dir_id", legacyExact); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+		t.Fatalf("legacy exact dev:ino sync failed: %v", err)
+	}
+	gotID, _, _ = st.GetMeta("sync_local_dir_id")
+	if gotID != wantFSID {
+		t.Fatalf("expected legacy exact dev:ino to upgrade to %q, got %q", wantFSID, gotID)
+	}
+
+	// Case 2: Non-anonymous (block device major != 0) dev mismatch is always rejected.
+	nonAnonDev := unix.Mkdev(8, 1)
+	if err := st.SetMeta("sync_local_dir_id", fmt.Sprintf("%d:%d", nonAnonDev, statT.Ino)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+		t.Fatal("expected non-anonymous device ID mismatch to be rejected")
+	}
+
+	// Case 3: Legacy anonymous device (major == 0, e.g. Btrfs/tmpfs) with shifted minor
+	// number across reboot migrates cleanly when inode matches AND baseline content verifies.
+	if unix.Major(statT.Dev) == 0 {
+		shiftedMinor := (unix.Minor(statT.Dev) + 2) & 0xff
+		if shiftedMinor == unix.Minor(statT.Dev) {
+			shiftedMinor = (shiftedMinor + 1) & 0xff
+		}
+		shiftedAnonDev := unix.Mkdev(0, shiftedMinor)
+		legacyShifted := fmt.Sprintf("%d:%d", shiftedAnonDev, statT.Ino)
+
+		// 3a: Must reject if baseline content is missing (e.g. empty directory that somehow reused inode).
+		if err := os.Remove(filepath.Join(localDir, "important.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetMeta("sync_local_dir_id", legacyShifted); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err == nil {
+			t.Fatal("expected shifted anonymous dev migration to fail when tracked file is missing")
+		}
+		if _, exists := rem.files["important.txt"]; !exists {
+			t.Fatal("remote file must not be deleted when shifted anon dev migration is rejected")
+		}
+
+		// 3b: Restore verified tracked file -> migration succeeds and upgrades to fsid!
+		if err := os.WriteFile(filepath.Join(localDir, "important.txt"), []byte("cloud-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil {
+			t.Fatalf("shifted anonymous dev migration with verified content failed: %v", err)
+		}
+		gotID, _, _ = st.GetMeta("sync_local_dir_id")
+		if gotID != wantFSID {
+			t.Fatalf("expected shifted anonymous dev to upgrade to %q, got %q", wantFSID, gotID)
+		}
 	}
 }

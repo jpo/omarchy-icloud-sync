@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -768,6 +769,107 @@ func dirFSIdentity(info os.FileInfo) string {
 	return ""
 }
 
+// persistentDirFSIdentity returns a reboot-stable directory identity suitable for
+// persisting in state.db. On Linux filesystems like Btrfs, st_dev is a dynamically
+// allocated anonymous device (major=0) that can change across reboots depending on
+// mount order, whereas statfs f_fsid is derived from the persistent filesystem UUID
+// (and for Btrfs, mixed with the persistent subvolume ID). Falls back to st_dev:st_ino
+// when f_fsid is unavailable or zero.
+func persistentDirFSIdentity(dirPath string, info os.FileInfo) string {
+	if info == nil {
+		return ""
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return ""
+	}
+	var sfs unix.Statfs_t
+	if err := unix.Statfs(dirPath, &sfs); err == nil {
+		v0, v1 := uint32(sfs.Fsid.Val[0]), uint32(sfs.Fsid.Val[1])
+		if v0 != 0 || v1 != 0 {
+			return fmt.Sprintf("fsid:%08x%08x:%d", v0, v1, st.Ino)
+		}
+	}
+	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+}
+
+func parseLegacyDevIno(id string) (uint64, uint64, bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	dev, err1 := strconv.ParseUint(parts[0], 10, 64)
+	ino, err2 := strconv.ParseUint(parts[1], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return dev, ino, true
+}
+
+func verifyBaselineContentMatch(localDir string, baseline map[string]state.SyncRecord) bool {
+	hasTrackedFiles := false
+	for _, rec := range baseline {
+		if rec.ItemType == models.ItemTypeFile {
+			hasTrackedFiles = true
+			break
+		}
+	}
+	if hasTrackedFiles {
+		for rel, rec := range baseline {
+			if rec.ItemType != models.ItemTypeFile || !isSafeRelPath(rel) {
+				continue
+			}
+			p := filepath.Join(localDir, filepath.FromSlash(rel))
+			fi, lerr := os.Lstat(p)
+			if lerr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			if rec.LocalSize != nil && fi.Size() != *rec.LocalSize {
+				continue
+			}
+			if rec.LocalSHA256 != nil && *rec.LocalSHA256 != "" {
+				sha, shaErr := ComputeSHA256(p)
+				if shaErr != nil || sha != *rec.LocalSHA256 {
+					continue
+				}
+			}
+			return true
+		}
+		return false
+	}
+	genericTop := map[string]bool{"documents": true, "desktop": true, "downloads": true, "pictures": true, "movies": true}
+	for rel := range baseline {
+		if !isSafeRelPath(rel) {
+			continue
+		}
+		if genericTop[strings.ToLower(rel)] {
+			continue
+		}
+		if fi, lerr := os.Lstat(filepath.Join(localDir, filepath.FromSlash(rel))); lerr == nil && fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// isLegacyAnonDevMigration reports whether recordedDirID is a pre-fsid "dev:ino"
+// binding whose anonymous device number (major=0, e.g. Btrfs/ZFS/FUSE) shifted
+// across a reboot while keeping the same directory inode and verified baseline content.
+func isLegacyAnonDevMigration(recordedDirID, curRuntimeID, localDir string, baseline map[string]state.SyncRecord) bool {
+	recDev, recIno, okRec := parseLegacyDevIno(recordedDirID)
+	curDev, curIno, okCur := parseLegacyDevIno(curRuntimeID)
+	if !okRec || !okCur {
+		return false
+	}
+	if unix.Major(recDev) != 0 || unix.Major(curDev) != 0 {
+		return false
+	}
+	if recIno != curIno {
+		return false
+	}
+	return verifyBaselineContentMatch(localDir, baseline)
+}
+
 func verifyRootIdentity(localDir, expectedDirID string) error {
 	if expectedDirID == "" {
 		return nil
@@ -821,9 +923,10 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 		)
 	}
 
-	var curDirID string
+	var curRuntimeID, curPersistID string
 	if info, statErr := os.Stat(localDir); statErr == nil && info.IsDir() {
-		curDirID = dirFSIdentity(info)
+		curRuntimeID = dirFSIdentity(info)
+		curPersistID = persistentDirFSIdentity(localDir, info)
 	} else if hasBaseline || opts.RebindRoot {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return "", false, fmt.Errorf(
@@ -840,61 +943,19 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 	// Guard against missing/unmounted/replaced/unrelated local root when baseline already tracks items!
 	if hasBaseline {
 		if !opts.RebindRoot {
-			if hasDirID && recordedDirID != "" && curDirID != "" && recordedDirID != curDirID {
-				return "", false, fmt.Errorf(
-					"%w: local sync root %q filesystem identity changed (%s -> %s); refusing to sync an unmounted or replaced directory and delete cloud files (run 'icloud-sync sync --rebind-root' to explicitly bind this directory while preserving your baseline)",
-					models.ErrICloudSync, localDir, recordedDirID, curDirID,
-				)
+			if hasDirID && recordedDirID != "" && curPersistID != "" && recordedDirID != curPersistID {
+				legacyExactMatch := curRuntimeID != "" && recordedDirID == curRuntimeID
+				if !legacyExactMatch && !isLegacyAnonDevMigration(recordedDirID, curRuntimeID, localDir, baseline) {
+					return "", false, fmt.Errorf(
+						"%w: local sync root %q filesystem identity changed (%s -> %s); refusing to sync an unmounted or replaced directory and delete cloud files (run 'icloud-sync sync --rebind-root' to explicitly bind this directory while preserving your baseline)",
+						models.ErrICloudSync, localDir, recordedDirID, curPersistID,
+					)
+				}
 			}
 			// Upgrading an existing populated DB without sync_local_dir or sync_local_dir_id: never accept
 			// an empty directory or bare shared folder name (like "Documents") as proof of identity.
 			if !hasDir || recordedDir == "" || !hasDirID || recordedDirID == "" {
-				hasTrackedFiles := false
-				for _, rec := range baseline {
-					if rec.ItemType == models.ItemTypeFile {
-						hasTrackedFiles = true
-						break
-					}
-				}
-				matched := false
-				if hasTrackedFiles {
-					for rel, rec := range baseline {
-						if rec.ItemType != models.ItemTypeFile || !isSafeRelPath(rel) {
-							continue
-						}
-						p := filepath.Join(localDir, filepath.FromSlash(rel))
-						fi, lerr := os.Lstat(p)
-						if lerr != nil || !fi.Mode().IsRegular() {
-							continue
-						}
-						if rec.LocalSize != nil && fi.Size() != *rec.LocalSize {
-							continue
-						}
-						if rec.LocalSHA256 != nil && *rec.LocalSHA256 != "" {
-							sha, shaErr := ComputeSHA256(p)
-							if shaErr != nil || sha != *rec.LocalSHA256 {
-								continue
-							}
-						}
-						matched = true
-						break
-					}
-				} else {
-					genericTop := map[string]bool{"documents": true, "desktop": true, "downloads": true, "pictures": true, "movies": true}
-					for rel := range baseline {
-						if !isSafeRelPath(rel) {
-							continue
-						}
-						if genericTop[strings.ToLower(rel)] {
-							continue
-						}
-						if fi, lerr := os.Lstat(filepath.Join(localDir, filepath.FromSlash(rel))); lerr == nil && fi.IsDir() {
-							matched = true
-							break
-						}
-					}
-				}
-				if !matched {
+				if !verifyBaselineContentMatch(localDir, baseline) {
 					return "", false, fmt.Errorf(
 						"%w: state database %s tracks existing files without a bound local_dir identity, and no verified tracked file exists in %q; refusing to bind to an unmounted, unrelated, or empty directory (run 'icloud-sync sync --rebind-root' to explicitly bind this directory while preserving your baseline and pending edits)",
 						models.ErrICloudSync, e.State.DBPath, localDir,
@@ -915,10 +976,11 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 				return "", false, err
 			}
 		}
-		// Always record the accepted root identity before transfers add baseline records, including
-		// when recreating an empty sync root (!hasBaseline) or explicitly rebinding (--rebind-root).
-		if curDirID != "" && (!hasDirID || recordedDirID == "" || (!hasBaseline && recordedDirID != curDirID) || (opts.RebindRoot && recordedDirID != curDirID)) {
-			if err := e.State.SetMeta("sync_local_dir_id", curDirID); err != nil {
+		// Always record the accepted persistent root identity before transfers add baseline records,
+		// including upgrading legacy dev:ino bindings, recreating an empty sync root (!hasBaseline),
+		// or explicitly rebinding (--rebind-root).
+		if curPersistID != "" && (!hasDirID || recordedDirID == "" || recordedDirID != curPersistID) {
+			if err := e.State.SetMeta("sync_local_dir_id", curPersistID); err != nil {
 				return "", false, err
 			}
 		}
@@ -928,7 +990,7 @@ func (e *Engine) verifyBaselineBinding(localDir string, baseline map[string]stat
 			}
 		}
 	}
-	return curDirID, needRemoteAccountBind, nil
+	return curRuntimeID, needRemoteAccountBind, nil
 }
 
 func (e *Engine) verifyLegacyRemoteAccountOverlap(baseline map[string]state.SyncRecord, remoteItems map[string]models.RemoteItem, dryRun bool) error {
