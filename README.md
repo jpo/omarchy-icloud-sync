@@ -4,7 +4,7 @@ Two-way **iCloud Drive** sync CLI (`icloud-sync`), `systemd --user` background d
 
 ![Omarchy iCloud Drive bar panel](preview.png)
 
-> **Status: Public Beta (`v0.3.0`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
+> **Status: Public Beta (`v0.3.1`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
 
 ## Features
 
