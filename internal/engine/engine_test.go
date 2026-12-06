@@ -3702,6 +3702,9 @@ func TestPersistentRootIdentityUsesStableFSIDAndMigratesLegacyAnonDev(t *testing
 
 	// Case 2: Non-anonymous (block device major != 0) dev mismatch is always rejected.
 	nonAnonDev := unix.Mkdev(8, 1)
+	if nonAnonDev == statT.Dev {
+		nonAnonDev = unix.Mkdev(8, 2)
+	}
 	if err := st.SetMeta("sync_local_dir_id", fmt.Sprintf("%d:%d", nonAnonDev, statT.Ino)); err != nil {
 		t.Fatal(err)
 	}
