@@ -14,7 +14,7 @@ optdepends=(
 )
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('ec269d0cfed7b1e78a8260ebb9b8f54824bc66dfc1c84ac87b372f96b7868d27')
 
 build() {
   cd "${pkgname}-${pkgver}"
