@@ -81,11 +81,34 @@ test("parseStatus rejects path traversal when building localPath", () => {
     configured: true,
     local_dir: "/home/alice/iCloud",
     recent_events: [
-      { id: 1, occurred_at: 1700000200, action: "downloaded", rel_path: "../.ssh/authorized_keys" }
+      { id: 1, occurred_at: 1700000200, action: "downloaded", rel_path: "../.ssh/authorized_keys" },
+      { id: 2, occurred_at: 1700000199, action: "downloaded", rel_path: "Docs/draft..v2.md" }
     ]
   })
   const parsed = Model.parseStatus(raw)
   assert.equal(parsed.files[0].localPath, "")
+  assert.equal(parsed.files[1].localPath, "/home/alice/iCloud/Docs/draft..v2.md")
+})
+
+test("parseStatus ignores untrusted local_path on recent_files and derives from local_dir", () => {
+  const raw = JSON.stringify({
+    configured: true,
+    local_dir: "/home/alice/iCloud",
+    recent_events: [],
+    recent_files: [
+      { rel_path: "Docs/ok.md", name: "ok.md", local_path: "/etc/passwd", last_synced_at: 1700000100 },
+      { rel_path: "../../etc/passwd", name: "passwd", local_path: "/etc/passwd", last_synced_at: 1700000090 }
+    ]
+  })
+  const parsed = Model.parseStatus(raw)
+  assert.equal(parsed.files[0].localPath, "/home/alice/iCloud/Docs/ok.md")
+  assert.equal(parsed.files[1].localPath, "")
+})
+
+test("shellQuote safely quotes paths containing spaces, quotes, and shell metacharacters", () => {
+  assert.equal(Model.shellQuote("icloud-sync"), "'icloud-sync'")
+  assert.equal(Model.shellQuote("/home/my user/.local/bin/icloud-sync"), "'/home/my user/.local/bin/icloud-sync'")
+  assert.equal(Model.shellQuote("/home/o'rourke/$(id)/icloud-sync"), "'/home/o'\\''rourke/$(id)/icloud-sync'")
 })
 
 test("parseLogs cleans slog prefix and reverses to newest first", () => {

@@ -136,11 +136,19 @@ function splitRelPath(relPath) {
   }
 }
 
+function shellQuote(value) {
+  var text = String(value === undefined || value === null ? "" : value)
+  return "'" + text.replace(/'/g, "'\\''") + "'"
+}
+
 function joinLocalPath(localDir, relPath) {
-  var base = String(localDir || "").replace(/\/+$/, "")
-  var rel = String(relPath || "").replace(/^\/+/, "")
+  var base = cleanPlainText(localDir || "", 512).replace(/\/+$/, "")
+  var rel = cleanPlainText(relPath || "", 512).replace(/^\/+/, "").replace(/\/+$/, "")
   if (base === "" || rel === "") return ""
-  if (rel.indexOf("..") !== -1) return ""
+  var parts = rel.split("/")
+  for (var i = 0; i < parts.length; i++) {
+    if (parts[i] === "" || parts[i] === "." || parts[i] === "..") return ""
+  }
   return base + "/" + rel
 }
 
@@ -185,7 +193,7 @@ function mergeFiles(recentEvents, recentFiles, localDir) {
         relPath: fRel,
         name: cleanPlainText(f.name || fParts.name || fRel, 200),
         folder: cleanPlainText(f.folder !== undefined ? f.folder : fParts.folder, 300),
-        localPath: cleanPlainText(f.local_path || joinLocalPath(localDir, fRel), 600),
+        localPath: joinLocalPath(localDir, fRel),
         action: "synced",
         detail: "",
         timestamp: clampTs(f.last_synced_at || f.modified_at),
@@ -421,6 +429,8 @@ if (typeof module !== "undefined") {
   module.exports = {
     sanitizeText: sanitizeText,
     cleanPlainText: cleanPlainText,
+    shellQuote: shellQuote,
+    joinLocalPath: joinLocalPath,
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
     parseLiveStatus: parseLiveStatus,

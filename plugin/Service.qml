@@ -202,15 +202,15 @@ Item {
   }
 
   function openReauth() {
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", cliBinary + " reauth"])
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " reauth"])
   }
 
   function openSetup() {
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", cliBinary + " init"])
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " init"])
   }
 
   function openLiveLogs() {
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", cliBinary + " service logs -f"])
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " service logs -f"])
   }
 
   // Watch status.json reactively so daemon state changes appear immediately with zero polling.
