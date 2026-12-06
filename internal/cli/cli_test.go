@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jpo/icloud-sync/internal/cli"
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/models"
-	"github.com/jpo/icloud-sync/internal/state"
-	"github.com/jpo/icloud-sync/internal/statusfile"
-	"github.com/jpo/icloud-sync/internal/systemd"
+	"github.com/jpo/omarchy-icloud-sync/internal/cli"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/statusfile"
+	"github.com/jpo/omarchy-icloud-sync/internal/systemd"
 )
 
 func TestCLIVersionInitAndStatus(t *testing.T) {
@@ -258,5 +258,36 @@ func TestCLIStatusJSONAndActivityJSON(t *testing.T) {
 	}
 	if len(act.RecentEvents) != 1 || len(act.RecentFiles) != 1 || len(act.RecentRuns) != 1 {
 		t.Fatalf("unexpected activity report: %+v", act)
+	}
+}
+
+func TestCLIPluginInstallAndUninstall(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	target := filepath.Join(tmp, "config", "omarchy", "plugins", "jpo.icloud-sync")
+
+	var out bytes.Buffer
+	cmd := cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"plugin", "install", "--dir", target})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("plugin install failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "jpo.icloud-sync") {
+		t.Fatalf("unexpected plugin install output: %q", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(target, "manifest.json")); err != nil {
+		t.Fatalf("expected manifest.json in installed plugin dir: %v", err)
+	}
+
+	out.Reset()
+	cmd = cli.NewRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"plugin", "uninstall", "--dir", target})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("plugin uninstall failed: %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("expected plugin dir to be removed")
 	}
 }

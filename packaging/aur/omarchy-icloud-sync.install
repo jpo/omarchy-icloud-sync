@@ -1,0 +1,20 @@
+post_install() {
+  cat <<'EOF'
+==> omarchy-icloud-sync installed (/usr/bin/icloud-sync)
+==> Quick start:
+    1. icloud-sync init
+    2. icloud-sync login
+    3. icloud-sync sync --dry-run
+    4. systemctl --user enable --now icloud-sync.service
+    5. icloud-sync plugin install --enable   # installs Omarchy bar widget jpo.icloud-sync
+EOF
+}
+
+post_upgrade() {
+  cat <<'EOF'
+==> To refresh the bundled Omarchy bar plugin after upgrading:
+    icloud-sync plugin install
+==> Restart your user daemon if running:
+    systemctl --user restart icloud-sync.service
+EOF
+}

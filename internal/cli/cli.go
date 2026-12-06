@@ -19,17 +19,19 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/daemon"
-	"github.com/jpo/icloud-sync/internal/engine"
-	"github.com/jpo/icloud-sync/internal/icloud"
-	"github.com/jpo/icloud-sync/internal/models"
-	"github.com/jpo/icloud-sync/internal/state"
-	"github.com/jpo/icloud-sync/internal/statusfile"
-	"github.com/jpo/icloud-sync/internal/systemd"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/daemon"
+	"github.com/jpo/omarchy-icloud-sync/internal/engine"
+	"github.com/jpo/omarchy-icloud-sync/internal/icloud"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/omarchyplugin"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/statusfile"
+	"github.com/jpo/omarchy-icloud-sync/internal/systemd"
 )
 
-const Version = "0.2.0"
+// Version is set at build time via -ldflags "-X github.com/jpo/omarchy-icloud-sync/internal/cli.Version=...".
+var Version = "0.3.0-dev"
 
 // ExitError carries a specific process exit code.
 type ExitError struct {
@@ -184,6 +186,7 @@ func NewRootCmd() *cobra.Command {
 		newStatusCmd(),
 		newActivityCmd(),
 		newServiceCmd(),
+		newPluginCmd(),
 	)
 
 	return root
@@ -1475,6 +1478,70 @@ func newServiceCmd() *cobra.Command {
 		logsCmd,
 	)
 	return svc
+}
+
+func newPluginCmd() *cobra.Command {
+	pluginCmd := &cobra.Command{
+		Use:   "plugin",
+		Short: "Install or remove the bundled Omarchy shell bar plugin.",
+	}
+
+	var (
+		force   bool
+		enable  bool
+		section string
+		dir     string
+	)
+	installCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install the bundled Omarchy bar plugin (jpo.icloud-sync).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			installedDir, err := omarchyplugin.Install(dir, force)
+			if err != nil {
+				return err
+			}
+			omarchyplugin.RescanShellPlugins()
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Installed Omarchy plugin %s to %s\n", omarchyplugin.PluginID, installedDir)
+			if enable {
+				if err := omarchyplugin.PutOnBar(section); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "Added %s to the Omarchy bar (%s section).\n", omarchyplugin.PluginID, section)
+			} else {
+				fmt.Fprintf(out, "Next step: run 'omarchy bar put %s --section right' to add it to your bar.\n", omarchyplugin.PluginID)
+			}
+			return nil
+		},
+	}
+	installCmd.Flags().BoolVar(&force, "force", false, "Overwrite even if the plugin directory is git-managed")
+	installCmd.Flags().BoolVar(&enable, "enable", false, "Also add the widget to the Omarchy bar")
+	installCmd.Flags().StringVar(&section, "section", "right", "Bar section to place the widget in when --enable is used")
+	installCmd.Flags().StringVar(&dir, "dir", "", "Custom plugin target directory")
+
+	var uninstallDir string
+	uninstallCmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Remove the installed Omarchy bar plugin (jpo.icloud-sync).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			existed, err := omarchyplugin.Uninstall(uninstallDir)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if existed {
+				omarchyplugin.RescanShellPlugins()
+				fmt.Fprintf(out, "Removed Omarchy plugin %s.\n", omarchyplugin.PluginID)
+			} else {
+				fmt.Fprintf(out, "Omarchy plugin %s was not installed.\n", omarchyplugin.PluginID)
+			}
+			return nil
+		},
+	}
+	uninstallCmd.Flags().StringVar(&uninstallDir, "dir", "", "Custom plugin target directory")
+
+	pluginCmd.AddCommand(installCmd, uninstallCmd)
+	return pluginCmd
 }
 
 // Execute runs the CLI and returns the process exit code.

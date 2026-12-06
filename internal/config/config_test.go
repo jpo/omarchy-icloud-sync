@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jpo/icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
 )
 
 func TestConfigRoundTripAndValidation(t *testing.T) {

@@ -22,8 +22,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
 )
 
 const (

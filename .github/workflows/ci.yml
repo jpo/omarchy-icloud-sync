@@ -25,6 +25,9 @@ jobs:
       - name: Test with race detector
         run: go test -v -race ./...
 
+      - name: Test Omarchy plugin model
+        run: node --test plugin/Model.test.mjs
+
       - name: Cross-compile linux binaries
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/icloud-sync-amd64 ./cmd/icloud-sync

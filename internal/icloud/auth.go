@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jpo/icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
 )
 
 const (

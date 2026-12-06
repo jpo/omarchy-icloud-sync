@@ -6,8 +6,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/ignore"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/ignore"
 )
 
 func TestPathFilterPatternsAndIncludeFolders(t *testing.T) {

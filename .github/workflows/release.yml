@@ -19,14 +19,18 @@ jobs:
           go-version-file: go.mod
 
       - name: Run tests
-        run: go test -race ./...
+        run: |
+          go test -race ./...
+          node --test plugin/Model.test.mjs
 
       - name: Build release archives
         run: |
           mkdir -p dist
+          VERSION="${GITHUB_REF_NAME#v}"
+          LDFLAGS="-s -w -X github.com/jpo/omarchy-icloud-sync/internal/cli.Version=${VERSION}"
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=${arch} go build -trimpath -ldflags="-s -w" -o dist/icloud-sync ./cmd/icloud-sync
-            tar -C dist -czf "dist/icloud-sync_${GITHUB_REF_NAME}_linux_${arch}.tar.gz" icloud-sync
+            CGO_ENABLED=0 GOOS=linux GOARCH=${arch} go build -trimpath -ldflags="${LDFLAGS}" -o dist/icloud-sync ./cmd/icloud-sync
+            tar -C dist -czf "dist/omarchy-icloud-sync_${GITHUB_REF_NAME}_linux_${arch}.tar.gz" icloud-sync
             rm dist/icloud-sync
           done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)

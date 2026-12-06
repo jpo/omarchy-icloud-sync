@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jpo/icloud-sync/internal/engine"
-	"github.com/jpo/icloud-sync/internal/icloud"
-	"github.com/jpo/icloud-sync/internal/ignore"
-	"github.com/jpo/icloud-sync/internal/models"
-	"github.com/jpo/icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/engine"
+	"github.com/jpo/omarchy-icloud-sync/internal/icloud"
+	"github.com/jpo/omarchy-icloud-sync/internal/ignore"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
 )
 
 // TestSRPMatchesPyiCloudVectors verifies bit-for-bit parity with pyicloud's srp + SrpPassword.

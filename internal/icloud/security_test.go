@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jpo/icloud-sync/internal/engine"
-	"github.com/jpo/icloud-sync/internal/ignore"
-	"github.com/jpo/icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/engine"
+	"github.com/jpo/omarchy-icloud-sync/internal/ignore"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
 )
 
 func TestSecurityPathSegmentFiltering(t *testing.T) {

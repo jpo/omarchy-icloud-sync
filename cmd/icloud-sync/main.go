@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/jpo/icloud-sync/internal/cli"
+	"github.com/jpo/omarchy-icloud-sync/internal/cli"
 )
 
 func main() {

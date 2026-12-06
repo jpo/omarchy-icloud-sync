@@ -25,11 +25,11 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/ignore"
-	"github.com/jpo/icloud-sync/internal/models"
-	"github.com/jpo/icloud-sync/internal/planner"
-	"github.com/jpo/icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/ignore"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/planner"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
 )
 
 const ExpandSubtreeThreshold = 500

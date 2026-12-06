@@ -19,13 +19,13 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/engine"
-	"github.com/jpo/icloud-sync/internal/icloud"
-	"github.com/jpo/icloud-sync/internal/models"
-	"github.com/jpo/icloud-sync/internal/notify"
-	"github.com/jpo/icloud-sync/internal/state"
-	"github.com/jpo/icloud-sync/internal/statusfile"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/engine"
+	"github.com/jpo/omarchy-icloud-sync/internal/icloud"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/notify"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/statusfile"
 )
 
 // RemoteFactory constructs a RemoteDriveBackend for a sync cycle.

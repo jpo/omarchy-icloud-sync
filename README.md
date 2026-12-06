@@ -1,8 +1,8 @@
-# icloud-sync
+# omarchy-icloud-sync
 
-Two-way **iCloud Drive** sync CLI and `systemd --user` background daemon for Linux, written in pure Go (single static binary, no CGO) and built with **Omarchy** in mind.
+Two-way **iCloud Drive** sync CLI (`icloud-sync`), `systemd --user` background daemon, and native **Omarchy** shell bar plugin (`jpo.icloud-sync`), written in pure Go (single static binary, no CGO).
 
-> **Status: Public Beta (`v0.2.0`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
+> **Status: Public Beta (`v0.3.0`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
 
 ## Features
 
@@ -34,19 +34,19 @@ Two-way **iCloud Drive** sync CLI and `systemd --user` background daemon for Lin
 
 ### Option 1: Prebuilt binary (GitHub Releases)
 
-Download the latest `linux-amd64` or `linux-arm64` archive from [GitHub Releases](https://github.com/jpo/icloud-sync/releases) and install `icloud-sync` to `~/.local/bin/icloud-sync`.
+Download the latest `linux-amd64` or `linux-arm64` archive from [GitHub Releases](https://github.com/jpo/omarchy-icloud-sync/releases) and install `icloud-sync` to `~/.local/bin/icloud-sync`.
 
 ### Option 2: `go install` (requires Go 1.26+)
 
 ```bash
-go install github.com/jpo/icloud-sync/cmd/icloud-sync@latest
+go install github.com/jpo/omarchy-icloud-sync/cmd/icloud-sync@latest
 ```
 
 ### Option 3: Build from source
 
 ```bash
-git clone https://github.com/jpo/icloud-sync.git
-cd icloud-sync
+git clone https://github.com/jpo/omarchy-icloud-sync.git
+cd omarchy-icloud-sync
 make install   # builds and installs to ~/.local/bin/icloud-sync
 ```
 
@@ -120,22 +120,26 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync status [--json]` | Show config, auth session age, tracked items, last sync, live daemon state, and service state |
 | `icloud-sync activity [--json] [-n N]` | Show recent file sync events and recently synced files |
 | `icloud-sync service install\|uninstall\|start\|stop\|restart\|sync-now\|status\|logs [--json]` | Manage the `systemd --user` service, trigger an immediate sync, or view logs |
+| `icloud-sync plugin install [--enable] [--force] \| uninstall` | Install or remove the bundled Omarchy bar plugin (`jpo.icloud-sync`) |
 
 ## Omarchy Bar Plugin
 
-This repository includes a native Omarchy shell bar plugin in [`packaging/omarchy-plugin/`](packaging/omarchy-plugin/) that displays:
+This repository is also a directly installable Omarchy shell plugin ([`manifest.json`](manifest.json) + [`plugin/`](plugin/)) with plugin ID **`jpo.icloud-sync`**. It provides:
 
 - **Live bar indicator**: Up to date, actively syncing, paused, or urgent alert on 2FA expiration / sync error.
 - **Reactive updates**: Watches `~/.local/state/icloud-sync/status.json` via `FileView` so status updates immediately when the daemon or CLI syncs without polling.
-- **Keyboard-driven panel**: Pause/resume daemon toggle, *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
+- **Keyboard-driven panel**: Pause/resume daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
 
-Install the updated binary and plugin, then add it to your bar:
+Install the plugin either from the bundled CLI binary (recommended for AUR / GitHub Release installs):
 
 ```bash
-make install
-make install-plugin
-omarchy plugin validate ~/.config/omarchy/plugins/jpo.icloud-sync
-omarchy bar put jpo.icloud-sync --section right
+icloud-sync plugin install --enable
+```
+
+Or directly via Omarchy's native git plugin manager:
+
+```bash
+omarchy plugin add https://github.com/jpo/omarchy-icloud-sync.git --enable
 ```
 
 ## Security Notes

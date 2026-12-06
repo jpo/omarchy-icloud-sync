@@ -1,4 +1,4 @@
-module github.com/jpo/icloud-sync
+module github.com/jpo/omarchy-icloud-sync
 
 go 1.26.0
 

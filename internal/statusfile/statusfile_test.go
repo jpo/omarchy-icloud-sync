@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/jpo/icloud-sync/internal/state"
-	"github.com/jpo/icloud-sync/internal/statusfile"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/statusfile"
 )
 
 func TestWriteReadAndNormalizeStatusFile(t *testing.T) {

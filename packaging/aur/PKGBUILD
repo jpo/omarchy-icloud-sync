@@ -1,0 +1,44 @@
+# Maintainer: jpo <https://github.com/jpo>
+pkgname=omarchy-icloud-sync
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Two-way iCloud Drive sync CLI, systemd user daemon, and Omarchy shell bar plugin"
+arch=('x86_64' 'aarch64')
+url="https://github.com/jpo/omarchy-icloud-sync"
+license=('MIT')
+depends=('glibc')
+makedepends=('go')
+optdepends=(
+  '1password-cli: fetch Apple ID password via op:// secret reference during login/reauth'
+  'libnotify: desktop notifications for conflicts, errors, and 2FA re-authentication'
+)
+install="${pkgname}.install"
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export CGO_ENABLED=0
+  go build \
+    -trimpath \
+    -buildmode=pie \
+    -mod=readonly \
+    -modcacherw \
+    -ldflags="-s -w -X github.com/jpo/omarchy-icloud-sync/internal/cli.Version=${pkgver}" \
+    -o icloud-sync \
+    ./cmd/icloud-sync
+}
+
+check() {
+  cd "${pkgname}-${pkgver}"
+  go test ./...
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 icloud-sync "${pkgdir}/usr/bin/icloud-sync"
+  sed 's|^ExecStart=.*|ExecStart=/usr/bin/icloud-sync daemon|' \
+    packaging/systemd/icloud-sync.service \
+    | install -Dm644 /dev/stdin "${pkgdir}/usr/lib/systemd/user/icloud-sync.service"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

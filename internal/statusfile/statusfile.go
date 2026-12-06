@@ -8,8 +8,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
 )
 
 // LiveStatus represents the current reactive daemon/sync state written atomically to status.json.

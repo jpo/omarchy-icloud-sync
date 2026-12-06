@@ -16,13 +16,13 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/jpo/icloud-sync/internal/config"
-	"github.com/jpo/icloud-sync/internal/daemon"
-	"github.com/jpo/icloud-sync/internal/engine"
-	"github.com/jpo/icloud-sync/internal/ignore"
-	"github.com/jpo/icloud-sync/internal/models"
-	"github.com/jpo/icloud-sync/internal/notify"
-	"github.com/jpo/icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/config"
+	"github.com/jpo/omarchy-icloud-sync/internal/daemon"
+	"github.com/jpo/omarchy-icloud-sync/internal/engine"
+	"github.com/jpo/omarchy-icloud-sync/internal/ignore"
+	"github.com/jpo/omarchy-icloud-sync/internal/models"
+	"github.com/jpo/omarchy-icloud-sync/internal/notify"
+	"github.com/jpo/omarchy-icloud-sync/internal/state"
 )
 
 func TestDaemonRunOnceRecordsAuthRequired(t *testing.T) {
