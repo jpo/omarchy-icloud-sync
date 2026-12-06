@@ -1,8 +1,8 @@
 # omarchy-icloud-sync
 
-Two-way **iCloud Drive** sync CLI (`icloud-sync`), `systemd --user` background daemon, and native **Omarchy** shell bar plugin (`jpo.icloud-sync`), written in pure Go (single static binary, no CGO).
+Two-way **iCloud Drive** sync CLI (`icloud-sync`), `systemd --user` background daemon, and native **Omarchy** shell bar plugin (`io.github.jpo.icloud-sync`), written in pure Go (single static binary, no CGO).
 
-![Omarchy iCloud Drive bar panel](docs/panel-screenshot.png)
+![Omarchy iCloud Drive bar panel](preview.png)
 
 > **Status: Public Beta (`v0.3.0`)** — Always preview your first sync with `icloud-sync sync --dry-run` before running a live sync, and keep a backup of critical files.
 
@@ -122,15 +122,22 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 | `icloud-sync status [--json]` | Show config, auth session age, tracked items, last sync, live daemon state, and service state |
 | `icloud-sync activity [--json] [-n N]` | Show recent file sync events and recently synced files |
 | `icloud-sync service install\|uninstall\|start\|stop\|restart\|sync-now\|status\|logs [--json]` | Manage the `systemd --user` service, trigger an immediate sync, or view logs |
-| `icloud-sync plugin install [--enable] [--force] \| uninstall` | Install or remove the bundled Omarchy bar plugin (`jpo.icloud-sync`) |
+| `icloud-sync plugin install [--enable] [--force] \| uninstall` | Install or remove the bundled Omarchy bar plugin (`io.github.jpo.icloud-sync`) |
 
 ## Omarchy Bar Plugin
 
-This repository is also a directly installable Omarchy shell plugin ([`manifest.json`](manifest.json) + [`plugin/`](plugin/)) with plugin ID **`jpo.icloud-sync`**. It provides:
+This repository is also a directly installable Omarchy shell plugin ([`manifest.json`](manifest.json) + [`plugin/`](plugin/)) with plugin ID **`io.github.jpo.icloud-sync`**. It provides:
 
 - **Live bar indicator**: Up to date, actively syncing, paused, or urgent alert on 2FA expiration / sync error.
 - **Reactive updates**: Watches `~/.local/state/icloud-sync/status.json` via `FileView` so status updates immediately when the daemon or CLI syncs without polling.
 - **Keyboard-driven panel**: Pause/resume daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
+
+### Dependencies
+
+- **Required**: Omarchy 4.5 / 4.6+ shell (`omarchy-shell`) and the `icloud-sync` CLI binary in your `PATH` (or `~/.local/bin/icloud-sync`). Installing the bar plugin via `omarchy plugin add` only installs the QML widget — install the `icloud-sync` binary using one of the [Installation](#installation) options above and complete `icloud-sync init` + `icloud-sync login`.
+- **Optional**: [`1password-cli`](https://developer.1password.com/docs/cli/) (`op`) for fetching your Apple ID password via `password_ref = "op://..."` during `login`/`reauth`, and `libnotify` (`notify-send`) for desktop notifications.
+
+### Installing the Plugin
 
 Install the plugin either from the bundled CLI binary (recommended for AUR / GitHub Release installs):
 
@@ -138,10 +145,33 @@ Install the plugin either from the bundled CLI binary (recommended for AUR / Git
 icloud-sync plugin install --enable
 ```
 
-Or directly via Omarchy's native git plugin manager:
+Or directly via Omarchy's native git plugin manager (after installing the `icloud-sync` CLI binary):
 
 ```bash
 omarchy plugin add https://github.com/jpo/omarchy-icloud-sync.git --enable
+```
+
+## Uninstall
+
+To remove the Omarchy bar plugin, background service, and CLI binary:
+
+```bash
+# 1. Remove the Omarchy bar plugin (use whichever matches how you installed it)
+omarchy plugin remove io.github.jpo.icloud-sync
+# or:
+icloud-sync plugin uninstall
+
+# 2. Stop and uninstall the systemd --user daemon
+icloud-sync service uninstall
+
+# 3. Remove the binary (if installed to ~/.local/bin)
+rm -f ~/.local/bin/icloud-sync
+```
+
+To also remove your configuration, cached 2FA session, and SQLite sync state (your synced files in `~/iCloud` are untouched):
+
+```bash
+rm -rf ~/.config/icloud-sync ~/.local/state/icloud-sync
 ```
 
 ## Security Notes

@@ -1494,7 +1494,7 @@ func newPluginCmd() *cobra.Command {
 	)
 	installCmd := &cobra.Command{
 		Use:   "install",
-		Short: "Install the bundled Omarchy bar plugin (jpo.icloud-sync).",
+		Short: "Install the bundled Omarchy bar plugin (io.github.jpo.icloud-sync).",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			installedDir, err := omarchyplugin.Install(dir, force)
 			if err != nil {
@@ -1522,7 +1522,7 @@ func newPluginCmd() *cobra.Command {
 	var uninstallDir string
 	uninstallCmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Remove the installed Omarchy bar plugin (jpo.icloud-sync).",
+		Short: "Remove the installed Omarchy bar plugin (io.github.jpo.icloud-sync).",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			existed, err := omarchyplugin.Uninstall(uninstallDir)
 			if err != nil {

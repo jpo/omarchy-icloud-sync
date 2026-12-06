@@ -2,7 +2,7 @@
 
 BINARY := icloud-sync
 INSTALL_DIR ?= $(HOME)/.local/bin
-PLUGIN_ID := jpo.icloud-sync
+PLUGIN_ID := io.github.jpo.icloud-sync
 PLUGIN_DIR ?= $(HOME)/.config/omarchy/plugins/$(PLUGIN_ID)
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo 0.3.0-dev)
 LDFLAGS := -s -w -X github.com/jpo/omarchy-icloud-sync/internal/cli.Version=$(VERSION)

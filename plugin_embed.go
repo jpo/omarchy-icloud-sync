@@ -3,7 +3,7 @@ package omarchyicloudsync
 import "embed"
 
 // PluginID is the canonical Omarchy shell plugin identifier.
-const PluginID = "jpo.icloud-sync"
+const PluginID = "io.github.jpo.icloud-sync"
 
 // PluginFS embeds the Omarchy shell plugin manifest, QML/JS sources, and i18n catalogs.
 //

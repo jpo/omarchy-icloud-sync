@@ -6,7 +6,7 @@ post_install() {
     2. icloud-sync login
     3. icloud-sync sync --dry-run
     4. systemctl --user enable --now icloud-sync.service
-    5. icloud-sync plugin install --enable   # installs Omarchy bar widget jpo.icloud-sync
+    5. icloud-sync plugin install --enable   # installs Omarchy bar widget io.github.jpo.icloud-sync
 EOF
 }
 

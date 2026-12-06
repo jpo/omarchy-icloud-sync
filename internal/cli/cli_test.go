@@ -264,7 +264,7 @@ func TestCLIStatusJSONAndActivityJSON(t *testing.T) {
 func TestCLIPluginInstallAndUninstall(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
-	target := filepath.Join(tmp, "config", "omarchy", "plugins", "jpo.icloud-sync")
+	target := filepath.Join(tmp, "config", "omarchy", "plugins", "io.github.jpo.icloud-sync")
 
 	var out bytes.Buffer
 	cmd := cli.NewRootCmd()
@@ -273,7 +273,7 @@ func TestCLIPluginInstallAndUninstall(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("plugin install failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "jpo.icloud-sync") {
+	if !strings.Contains(out.String(), "io.github.jpo.icloud-sync") {
 		t.Fatalf("unexpected plugin install output: %q", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(target, "manifest.json")); err != nil {

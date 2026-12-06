@@ -9,8 +9,8 @@ import "Model.js" as Model
 
 Panel {
   id: root
-  moduleName: "jpo.icloud-sync"
-  ipcTarget: "jpo.icloud-sync"
+  moduleName: "io.github.jpo.icloud-sync"
+  ipcTarget: "io.github.jpo.icloud-sync"
   manageIpc: false
 
   // Optional override for `omarchy agent look plugin --set previewState=...`

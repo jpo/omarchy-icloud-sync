@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "jpo.icloud-sync",
+  "id": "io.github.jpo.icloud-sync",
   "name": "iCloud Drive",
   "version": "0.3.0",
   "author": "jpo",

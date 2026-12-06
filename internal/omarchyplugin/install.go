@@ -25,7 +25,7 @@ func DefaultPluginsDir() string {
 	return filepath.Join(base, "omarchy", "plugins")
 }
 
-// DefaultPluginDir returns the default installation path for jpo.icloud-sync.
+// DefaultPluginDir returns the default installation path for io.github.jpo.icloud-sync.
 func DefaultPluginDir() string {
 	return filepath.Join(DefaultPluginsDir(), PluginID)
 }
