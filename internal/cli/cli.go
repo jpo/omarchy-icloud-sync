@@ -1392,12 +1392,25 @@ func newServiceCmd() *cobra.Command {
 		Short: "Manage the systemd --user background sync daemon.",
 	}
 
-	var enable bool
+	var (
+		enable     bool
+		configPath string
+	)
 	installCmd := &cobra.Command{
 		Use:   "install",
 		Short: "Install the systemd --user service unit for icloud-sync.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			unitPath, err := systemd.InstallService(enable, "")
+			var execStart string
+			if cmd.Flags().Changed("config") {
+				if strings.TrimSpace(configPath) != "" {
+					execStart = systemd.ResolveExecStartWithConfig(configPath)
+				} else {
+					execStart = systemd.ResolveExecStart()
+				}
+			} else {
+				execStart = systemd.ResolveExecStartPreservingExisting()
+			}
+			unitPath, err := serviceInstallFn(enable, execStart)
 			if err != nil {
 				return fmt.Errorf("failed to install service: %w", err)
 			}
@@ -1411,6 +1424,7 @@ func newServiceCmd() *cobra.Command {
 		},
 	}
 	installCmd.Flags().BoolVar(&enable, "enable", true, "Enable and start immediately")
+	installCmd.Flags().StringVar(&configPath, "config", "", "Custom config path (preserves existing unit arguments when omitted)")
 
 	uninstallCmd := &cobra.Command{
 		Use:   "uninstall",

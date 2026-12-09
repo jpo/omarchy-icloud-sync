@@ -41,25 +41,29 @@ func formatSystemdBinary(bin string) string {
 	return escaped
 }
 
-// ResolveExecStart determines the best ExecStart command for the systemd user service.
-// It prefers the currently executing icloud-sync binary so a user-local binary
-// (e.g. ~/.local/bin/icloud-sync) is not shadowed by an older copy earlier on PATH.
-func ResolveExecStart() string {
+func resolveBinaryPath() string {
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
 			exe = resolved
 		}
 		if filepath.Base(exe) == "icloud-sync" {
-			return formatSystemdBinary(exe) + " daemon"
+			return formatSystemdBinary(exe)
 		}
 	}
 	if bin, err := exec.LookPath("icloud-sync"); err == nil {
-		return formatSystemdBinary(bin) + " daemon"
+		return formatSystemdBinary(bin)
 	}
 	if exe, err := os.Executable(); err == nil && exe != "" {
-		return formatSystemdBinary(exe) + " daemon"
+		return formatSystemdBinary(exe)
 	}
-	return "icloud-sync daemon"
+	return "icloud-sync"
+}
+
+// ResolveExecStart determines the best ExecStart command for the systemd user service.
+// It prefers the currently executing icloud-sync binary so a user-local binary
+// (e.g. ~/.local/bin/icloud-sync) is not shadowed by an older copy earlier on PATH.
+func ResolveExecStart() string {
+	return resolveBinaryPath() + " daemon"
 }
 
 // ResolveExecStartWithConfig builds an ExecStart command targeting a custom config path.
@@ -73,6 +77,147 @@ func ResolveExecStartWithConfig(configPath string) string {
 		trimmed = abs
 	}
 	return base + " --config " + formatSystemdBinary(trimmed)
+}
+
+func extractExecStartFromUnit(unitContent string) string {
+	var (
+		inService  bool
+		execStart  string
+		accum      strings.Builder
+		continuing bool
+	)
+	processLine := func(line string) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			return
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inService = strings.EqualFold(trimmed, "[Service]")
+			return
+		}
+		if !inService {
+			return
+		}
+		idx := strings.IndexByte(trimmed, '=')
+		if idx <= 0 {
+			return
+		}
+		if strings.TrimSpace(trimmed[:idx]) != "ExecStart" {
+			return
+		}
+		execStart = strings.TrimSpace(trimmed[idx+1:])
+	}
+
+	scanner := bufio.NewScanner(strings.NewReader(unitContent))
+	for scanner.Scan() {
+		raw := strings.TrimRight(scanner.Text(), "\r")
+		trimmed := strings.TrimSpace(raw)
+		if continuing {
+			if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+				continue
+			}
+			if strings.HasSuffix(raw, "\\") {
+				accum.WriteByte(' ')
+				accum.WriteString(strings.TrimSuffix(raw, "\\"))
+				continue
+			}
+			accum.WriteByte(' ')
+			accum.WriteString(raw)
+			processLine(accum.String())
+			accum.Reset()
+			continuing = false
+			continue
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasSuffix(raw, "\\") {
+			accum.WriteString(strings.TrimSuffix(raw, "\\"))
+			continuing = true
+			continue
+		}
+		processLine(raw)
+	}
+	if continuing {
+		processLine(accum.String())
+	}
+	return execStart
+}
+
+func splitFirstSystemdToken(s string) (string, string, bool) {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return "", "", false
+	}
+	var inSingle, inDouble, escaped bool
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '\'':
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case ' ', '\t':
+			return s[:i], strings.TrimSpace(s[i:]), true
+		}
+	}
+	if inSingle || inDouble || escaped {
+		return "", "", false
+	}
+	return s, "", true
+}
+
+func resolveExecStartFromUnit(unitContent, newBin string) (string, bool) {
+	existing := extractExecStartFromUnit(unitContent)
+	if existing == "" {
+		return "", false
+	}
+	_, rest, ok := splitFirstSystemdToken(existing)
+	if !ok || rest == "" {
+		return "", false
+	}
+	subcmd, _, ok := splitFirstSystemdToken(rest)
+	if !ok || strings.Trim(subcmd, `"'`) != "daemon" {
+		return "", false
+	}
+	return newBin + " " + rest, true
+}
+
+// ResolveExecStartPreservingExisting builds an ExecStart command using the
+// current icloud-sync binary while preserving existing daemon arguments
+// (such as --config) from an already-installed user unit if present.
+func ResolveExecStartPreservingExisting() string {
+	data, err := os.ReadFile(GetUnitPath())
+	if err == nil {
+		if cmd, ok := resolveExecStartFromUnit(string(data), resolveBinaryPath()); ok {
+			return cmd
+		}
+	}
+	return ResolveExecStart()
 }
 
 // RenderUnitFile renders the systemd --user unit file content.
