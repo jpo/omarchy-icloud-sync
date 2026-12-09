@@ -206,6 +206,20 @@ function mergeFiles(recentEvents, recentFiles, localDir) {
   return out
 }
 
+function parseProbeOutput(raw) {
+  var text = String(raw || "")
+  var nl = text.indexOf("\n")
+  if (nl < 0) {
+    return { binary: "", payload: text }
+  }
+  var first = text.substring(0, nl).replace(/\r$/, "")
+  var trimmed = first.trim()
+  if (trimmed === "" || trimmed.indexOf("{") === 0) {
+    return { binary: "", payload: text }
+  }
+  return { binary: first, payload: text.substring(nl + 1) }
+}
+
 function parseStatus(raw) {
   var text = String(raw || "").trim()
   if (text === "") return defaultStatus()
@@ -473,6 +487,7 @@ if (typeof module !== "undefined") {
     shellQuote: shellQuote,
     joinLocalPath: joinLocalPath,
     defaultStatus: defaultStatus,
+    parseProbeOutput: parseProbeOutput,
     parseStatus: parseStatus,
     parsePluginVersion: parsePluginVersion,
     parseCliVersionOutput: parseCliVersionOutput,

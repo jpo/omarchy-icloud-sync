@@ -10,7 +10,7 @@ Item {
   property bool panelOpen: false
   property var catalog: null
 
-  property bool installed: true
+  property bool installed: false
   property string cliVersion: ""
   property string pluginVersion: ""
   property bool configured: false
@@ -63,8 +63,9 @@ Item {
     return (Quickshell.env("HOME") || "") + "/.local/state"
   }
   readonly property string statusFilePath: stateHome + "/icloud-sync/status.json"
+  readonly property string _statusProbeScript:
+    'bin=""; if [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/icloud-sync" ] && [ -x "$HOME/.local/bin/icloud-sync" ]; then bin="$HOME/.local/bin/icloud-sync"; else bin="$(command -v icloud-sync 2>/dev/null || true)"; fi; [ -n "$bin" ] || exit 127; printf "%s\\n" "$bin"; exec "$bin" status --json --limit 25'
   property string cliBinary: "icloud-sync"
-  property bool _triedLocalBin: false
   property bool _versionProbed: false
 
   property string _statusOutput: ""
@@ -102,7 +103,10 @@ Item {
     _refreshPending = false
     _statusOutput = ""
     _statusError = ""
-    statusProcess.command = [cliBinary, "status", "--json", "--limit", "25"]
+    // Run via sh so missing binaries exit cleanly with 127 (firing onExited)
+    // instead of failing at QProcess spawn time, and check ~/.local/bin first
+    // to match bootstrap.sh's install path.
+    statusProcess.command = ["sh", "-c", _statusProbeScript]
     statusProcess.running = true
     if (includeLogs === true || panelOpen) {
       refreshLogs()
@@ -110,7 +114,7 @@ Item {
   }
 
   function refreshLogs() {
-    if (!installed || logsProcess.running) return
+    if (!hasLoaded || !installed || logsProcess.running) return
     _logsOutput = ""
     _logsError = ""
     logsProcess.command = [cliBinary, "service", "logs", "--json", "-n", String(logLines)]
@@ -349,25 +353,36 @@ Item {
     onExited: function(exitCode) {
       var stdout = String(statusStdout.text || root._statusOutput || "")
       var stderr = String(statusStderr.text || root._statusError || "")
-      if (exitCode === 0) {
-        root.applyStatus(stdout)
-      } else if (!root._triedLocalBin) {
-        // Retry once via ~/.local/bin/icloud-sync in case shell PATH omits ~/.local/bin.
-        root._triedLocalBin = true
-        let home = Quickshell.env("HOME") || ""
-        if (home !== "") {
-          root.cliBinary = home + "/.local/bin/icloud-sync"
-          root.refresh(root.panelOpen)
-          return
+      var probed = Model.parseProbeOutput(stdout)
+      if (probed.binary !== "") {
+        if (probed.binary !== root.cliBinary) {
+          root._versionProbed = false
         }
+        root.cliBinary = probed.binary
+      }
+      if (exitCode === 0) {
+        var wasInstalled = root.installed
+        root.applyStatus(probed.payload)
+        if (!wasInstalled && root.panelOpen) {
+          root.refreshLogs()
+        }
+      } else if (exitCode === 127) {
+        root.cliBinary = "icloud-sync"
         root.installed = false
+        root.configured = false
+        root.sessionPresent = false
+        root.cliVersion = ""
+        root._versionProbed = false
+        root.serviceState = "not-installed"
+        root.lastError = ""
         root.hasLoaded = true
       } else {
-        let combined = Model.cleanPlainText(stderr || stdout, 160)
-        if (combined === "" || exitCode === 127) {
+        let combined = Model.cleanPlainText(stderr || probed.payload, 160)
+        if (probed.binary === "" && combined === "") {
           root.installed = false
         } else {
-          root.lastError = combined
+          root.installed = true
+          root.lastError = combined || root.tr("status.readFailed", "Failed to read icloud-sync status")
         }
         root.hasLoaded = true
       }

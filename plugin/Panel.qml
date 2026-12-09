@@ -203,6 +203,7 @@ Panel {
   }
 
   function activateCursor() {
+    if (!svc.hasLoaded && previewState === "") return
     ensureCursor()
     if (focusSection === "alert") {
       if (!isInstalled) svc.openInstall()
@@ -462,7 +463,7 @@ Panel {
 
           // Call-to-action card for Install / Update CLI / Setup / Reauth / Enable Background Sync
           AlertActionRow {
-            visible: !root.isInstalled || root.isUpdateAvailable || !root.isConfigured || root.isAuthRequired || root.isNotEnabled
+            visible: (svc.hasLoaded || root.previewState !== "") && (!root.isInstalled || root.isUpdateAvailable || !root.isConfigured || root.isAuthRequired || root.isNotEnabled)
             width: parent.width
           }
 

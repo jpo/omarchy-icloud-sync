@@ -158,3 +158,21 @@ test("parsePluginVersion, parseCliVersionOutput, and isCliOutdated handle versio
   assert.equal(Model.isCliOutdated("0.5.0", "0.4.0"), false)
   assert.equal(Model.isCliOutdated("0.3.2", ""), false)
 })
+
+test("parseProbeOutput separates resolved binary path from JSON payload", () => {
+  const probed = Model.parseProbeOutput('/home/josh/.local/bin/icloud-sync\n{"configured":true}\n')
+  assert.equal(probed.binary, "/home/josh/.local/bin/icloud-sync")
+  assert.equal(probed.payload, '{"configured":true}\n')
+
+  const plainJson = Model.parseProbeOutput('{\n  "configured": true\n}\n')
+  assert.equal(plainJson.binary, "")
+  assert.equal(plainJson.payload, '{\n  "configured": true\n}\n')
+
+  const onlyBinary = Model.parseProbeOutput("/home/josh/.local/bin/icloud-sync\n")
+  assert.equal(onlyBinary.binary, "/home/josh/.local/bin/icloud-sync")
+  assert.equal(onlyBinary.payload, "")
+
+  const spacedPath = Model.parseProbeOutput('/home/my  user/.local/bin/icloud-sync\n{"configured":false}\n')
+  assert.equal(spacedPath.binary, "/home/my  user/.local/bin/icloud-sync")
+  assert.equal(spacedPath.payload, '{"configured":false}\n')
+})
