@@ -130,9 +130,15 @@ tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}" icloud-sync
 install -Dm755 "${TMP_DIR}/icloud-sync" "${INSTALL_PATH}"
 echo "Installed icloud-sync v${VERSION} to ${INSTALL_PATH}."
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet icloud-sync.service 2>/dev/null; then
-  echo "Restarting icloud-sync background service..."
-  systemctl --user restart icloud-sync.service || true
+if command -v systemctl >/dev/null 2>&1; then
+  USER_UNIT="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/icloud-sync.service"
+  if systemctl --user is-active --quiet icloud-sync.service 2>/dev/null; then
+    echo "Updating and restarting icloud-sync background service to use ${INSTALL_PATH}..."
+    "${INSTALL_PATH}" service install --enable || true
+  elif [[ -f "${USER_UNIT}" ]] || systemctl --user is-enabled --quiet icloud-sync.service 2>/dev/null; then
+    echo "Updating icloud-sync user service unit to use ${INSTALL_PATH}..."
+    "${INSTALL_PATH}" service install --enable=false || true
+  fi
 fi
 
 if (( FORCE_SETUP == 1 )) || [[ ! -f "${CONFIG_PATH}" ]]; then

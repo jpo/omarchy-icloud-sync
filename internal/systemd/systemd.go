@@ -42,7 +42,17 @@ func formatSystemdBinary(bin string) string {
 }
 
 // ResolveExecStart determines the best ExecStart command for the systemd user service.
+// It prefers the currently executing icloud-sync binary so a user-local binary
+// (e.g. ~/.local/bin/icloud-sync) is not shadowed by an older copy earlier on PATH.
 func ResolveExecStart() string {
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && resolved != "" {
+			exe = resolved
+		}
+		if filepath.Base(exe) == "icloud-sync" {
+			return formatSystemdBinary(exe) + " daemon"
+		}
+	}
 	if bin, err := exec.LookPath("icloud-sync"); err == nil {
 		return formatSystemdBinary(bin) + " daemon"
 	}
@@ -50,6 +60,19 @@ func ResolveExecStart() string {
 		return formatSystemdBinary(exe) + " daemon"
 	}
 	return "icloud-sync daemon"
+}
+
+// ResolveExecStartWithConfig builds an ExecStart command targeting a custom config path.
+func ResolveExecStartWithConfig(configPath string) string {
+	base := ResolveExecStart()
+	trimmed := strings.TrimSpace(configPath)
+	if trimmed == "" {
+		return base
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil && abs != "" {
+		trimmed = abs
+	}
+	return base + " --config " + formatSystemdBinary(trimmed)
 }
 
 // RenderUnitFile renders the systemd --user unit file content.

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -40,8 +42,14 @@ func promptYesNo(in *bufio.Reader, out io.Writer, question string, defaultYes bo
 	}
 	fmt.Fprintf(out, "%s %s: ", question, hint)
 	line, err := in.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return defaultYes, err
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return false, io.EOF
+			}
+		} else {
+			return defaultYes, err
+		}
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
 	if ans == "" {
@@ -254,8 +262,10 @@ func newSetupCmd() *cobra.Command {
 				cfgPath = config.GetConfigPath()
 			}
 			existing := config.DefaultConfig()
+			existingLoaded := false
 			if loaded, err := config.Load(cfgPath); err == nil {
 				existing = loaded
+				existingLoaded = true
 			}
 
 			reader := bufio.NewReader(cmd.InOrStdin())
@@ -331,6 +341,8 @@ func newSetupCmd() *cobra.Command {
 				return err
 			}
 			cfg.PasswordRef = passwordRef
+			cfg.Normalize()
+			configChanged := !existingLoaded || !reflect.DeepEqual(existing, cfg)
 
 			savedPath, err := config.Save(cfg, cfgPath)
 			if err != nil {
@@ -338,6 +350,16 @@ func newSetupCmd() *cobra.Command {
 			}
 			ensureLocalDirSafe(out, cfg.LocalDir)
 			fmt.Fprintf(out, "Saved configuration to %s\n", savedPath)
+
+			customExecStart := ""
+			if configPath != "" {
+				defaultPath := config.GetConfigPath()
+				absSaved, err1 := filepath.Abs(savedPath)
+				absDefault, err2 := filepath.Abs(defaultPath)
+				if err1 != nil || err2 != nil || filepath.Clean(absSaved) != filepath.Clean(absDefault) {
+					customExecStart = systemd.ResolveExecStartWithConfig(savedPath)
+				}
+			}
 
 			// Step 3: Sign in to Apple ID + 2FA
 			if !skipLogin {
@@ -380,9 +402,27 @@ func newSetupCmd() *cobra.Command {
 				fmt.Fprintln(out)
 				fmt.Fprintln(out, "Step 4 of 4: Automatic Background Sync")
 				if svcState == "active" {
-					fmt.Fprintln(out, "Background sync service is already running.")
-					if serviceSignalFn() {
-						fmt.Fprintln(out, "Triggered an immediate sync.")
+					if customExecStart != "" {
+						unitPath, err := serviceInstallFn(true, customExecStart)
+						if err != nil {
+							return fmt.Errorf("failed to update background sync service: %w", err)
+						}
+						fmt.Fprintf(out, "Updated and restarted background sync service (%s) with custom config.\n", unitPath)
+					} else if configChanged {
+						res := serviceActionFn("restart")
+						if res.ExitCode != 0 {
+							msg := strings.TrimSpace(res.Stderr)
+							if msg == "" {
+								msg = "failed to restart background sync service"
+							}
+							return errors.New(msg)
+						}
+						fmt.Fprintln(out, "Restarted background sync service to apply updated configuration.")
+					} else {
+						fmt.Fprintln(out, "Background sync service is already running.")
+						if serviceSignalFn() {
+							fmt.Fprintln(out, "Triggered an immediate sync.")
+						}
 					}
 				} else {
 					enableNow, err := promptYesNo(reader, out, "Enable and start automatic background syncing now?", true)
@@ -390,7 +430,7 @@ func newSetupCmd() *cobra.Command {
 						return err
 					}
 					if enableNow {
-						unitPath, err := serviceInstallFn(true, "")
+						unitPath, err := serviceInstallFn(true, customExecStart)
 						if err != nil {
 							return fmt.Errorf("failed to enable background sync service: %w", err)
 						}

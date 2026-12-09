@@ -135,8 +135,14 @@ func promptLine(in *bufio.Reader, out io.Writer, label, def string) (string, err
 		fmt.Fprintf(out, "%s: ", label)
 	}
 	line, err := in.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", io.EOF
+			}
+		} else {
+			return "", err
+		}
 	}
 	val := strings.TrimSpace(line)
 	if val == "" {
@@ -159,8 +165,14 @@ func readPasswordPrompt(in *bufio.Reader, rawIn io.Reader, out io.Writer, prompt
 		in = bufio.NewReader(rawIn)
 	}
 	line, err := in.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			if line == "" {
+				return "", io.EOF
+			}
+		} else {
+			return "", err
+		}
 	}
 	return strings.TrimRight(line, "\r\n"), nil
 }

@@ -46,3 +46,13 @@ func TestParseJournalJSONLines(t *testing.T) {
 		t.Fatalf("expected priority 3 to classify as error, got %+v", entries[3])
 	}
 }
+
+func TestResolveExecStartWithConfig(t *testing.T) {
+	cmd := ResolveExecStartWithConfig("/tmp/my configs/100%.toml")
+	if !strings.Contains(cmd, " daemon --config ") {
+		t.Fatalf("expected daemon --config in %q", cmd)
+	}
+	if !strings.HasSuffix(cmd, `"/tmp/my configs/100%%.toml"`) {
+		t.Fatalf("expected properly quoted and escaped config path in %q", cmd)
+	}
+}

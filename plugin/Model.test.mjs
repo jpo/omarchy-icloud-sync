@@ -141,11 +141,14 @@ test("runSummary and relativeTime format concisely", () => {
   assert.equal(Model.runSummary(run, nowMs), "2m ago · ↑3 ↓1")
 })
 
-test("parsePluginVersion and isCliOutdated detect older CLI binaries accurately", () => {
+test("parsePluginVersion, parseCliVersionOutput, and isCliOutdated handle version checks safely", () => {
   assert.equal(Model.parsePluginVersion('{"version":"0.4.0"}'), "0.4.0")
   assert.equal(Model.parsePluginVersion("not json"), "")
-  // Older CLI builds (<= 0.3.2) omit version from status --json
-  assert.equal(Model.isCliOutdated("", "0.4.0"), true)
+  assert.equal(Model.parseCliVersionOutput("icloud-sync 0.4.0\n"), "0.4.0")
+  assert.equal(Model.parseCliVersionOutput("icloud-sync 0.4.1-dev"), "0.4.1-dev")
+  assert.equal(Model.parseCliVersionOutput(""), "")
+  // Unknown/empty CLI version never triggers a false-positive update loop
+  assert.equal(Model.isCliOutdated("", "0.4.0"), false)
   assert.equal(Model.isCliOutdated("0.3.2", "0.4.0"), true)
   assert.equal(Model.isCliOutdated("0.4.0", "0.4.1"), true)
   // Same, newer, or local dev builds of same version should not prompt

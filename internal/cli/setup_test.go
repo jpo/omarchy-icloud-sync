@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -160,6 +161,13 @@ func TestSetupWizardFallsBackWhen1PasswordNotLinked(t *testing.T) {
 	}
 	serviceStateFn = func() string { return "active" }
 	serviceSignalFn = func() bool { return true }
+	restarted := false
+	serviceActionFn = func(action string) systemd.CmdResult {
+		if action == "restart" {
+			restarted = true
+		}
+		return systemd.CmdResult{ExitCode: 0}
+	}
 
 	// 1. Apple ID
 	// 2. Local dir (default)
@@ -185,6 +193,9 @@ func TestSetupWizardFallsBackWhen1PasswordNotLinked(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Integrate with 1Password CLI") {
 		t.Fatalf("expected 1Password CLI integration guidance in output:\n%s", out.String())
+	}
+	if !restarted {
+		t.Fatal("expected active daemon to be restarted after creating new config")
 	}
 }
 
@@ -264,7 +275,15 @@ func TestSetupWizardReauthPassesRefreshAndAppleIDChangeForcesFreshLogin(t *testi
 	opAvailableFn = func() bool { return false }
 	hasCachedSessionFn = func() bool { return true }
 	serviceStateFn = func() string { return "active" }
-	serviceSignalFn = func() bool { return false }
+	signaled := false
+	serviceSignalFn = func() bool { signaled = true; return true }
+	restarted := false
+	serviceActionFn = func(action string) systemd.CmdResult {
+		if action == "restart" {
+			restarted = true
+		}
+		return systemd.CmdResult{ExitCode: 0}
+	}
 
 	var gotRefresh bool
 	loginCalls := 0
@@ -274,7 +293,7 @@ func TestSetupWizardReauthPassesRefreshAndAppleIDChangeForcesFreshLogin(t *testi
 		return nil
 	}
 
-	// Case 1: Same Apple ID, user answers "y" to sign in again -> refresh must be true.
+	// Case 1: Same Apple ID and unchanged config -> refresh=true on "y", signal only (no restart).
 	input := strings.Join([]string{
 		"",  // keep alice@icloud.com
 		"",  // keep local dir
@@ -292,10 +311,15 @@ func TestSetupWizardReauthPassesRefreshAndAppleIDChangeForcesFreshLogin(t *testi
 	if loginCalls != 1 || !gotRefresh {
 		t.Fatalf("expected 1 fresh login call (refresh=true), got calls=%d refresh=%v", loginCalls, gotRefresh)
 	}
+	if !signaled || restarted {
+		t.Fatalf("expected unchanged config to signal active daemon without restarting; signaled=%v restarted=%v", signaled, restarted)
+	}
 
-	// Case 2: Different Apple ID -> must force fresh login without prompting to reuse cached session.
+	// Case 2: Different Apple ID -> must force fresh login AND restart active daemon.
 	loginCalls = 0
 	gotRefresh = false
+	signaled = false
+	restarted = false
 	input2 := strings.Join([]string{
 		"bob@icloud.com", // changed Apple ID
 		"",               // keep local dir
@@ -311,5 +335,67 @@ func TestSetupWizardReauthPassesRefreshAndAppleIDChangeForcesFreshLogin(t *testi
 	}
 	if loginCalls != 1 || !gotRefresh {
 		t.Fatalf("expected forced fresh login on apple_id change, got calls=%d refresh=%v", loginCalls, gotRefresh)
+	}
+	if !restarted {
+		t.Fatal("expected active daemon to restart when Apple ID changed")
+	}
+}
+
+func TestSetupWizardPassesCustomConfigPathToInstalledDaemon(t *testing.T) {
+	resetSetupHooks(t)
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	customCfg := filepath.Join(tmp, "custom dir", "my-config.toml")
+	opAvailableFn = func() bool { return false }
+	hasCachedSessionFn = func() bool { return false }
+	setupLoginFn = func(_ *cobra.Command, _ config.SyncConfig, _ *bufio.Reader, _, _ bool) error { return nil }
+	serviceStateFn = func() string { return "not-installed" }
+
+	var gotExecStart string
+	serviceInstallFn = func(enable bool, execStart string) (string, error) {
+		if !enable {
+			t.Fatal("expected enable=true")
+		}
+		gotExecStart = execStart
+		return filepath.Join(tmp, "icloud-sync.service"), nil
+	}
+
+	input := strings.Join([]string{
+		"alice@icloud.com",
+		filepath.Join(tmp, "iCloud"),
+		"n",
+		"y",
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	cmd := NewRootCmd()
+	cmd.SetIn(strings.NewReader(input))
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"setup", "--config", customCfg})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup --config failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(gotExecStart, "--config ") || !strings.Contains(gotExecStart, customCfg) {
+		t.Fatalf("expected ExecStart to include custom --config path %q, got %q", customCfg, gotExecStart)
+	}
+}
+
+func TestSetupWizardExitsOnEOF(t *testing.T) {
+	resetSetupHooks(t)
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+
+	var out bytes.Buffer
+	cmd := NewRootCmd()
+	cmd.SetIn(strings.NewReader(""))
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"setup"})
+
+	err := cmd.Execute()
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF on closed stdin, got %v", err)
 	}
 }

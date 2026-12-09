@@ -312,6 +312,13 @@ function parsePluginVersion(raw) {
   }
 }
 
+function parseCliVersionOutput(raw) {
+  var text = cleanPlainText(raw || "", 128)
+  if (text === "") return ""
+  var m = text.match(/\bv?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)\b/)
+  return m ? m[1] : ""
+}
+
 function parseSemver(versionStr) {
   var m = String(versionStr || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)/)
   if (!m) return null
@@ -320,9 +327,8 @@ function parseSemver(versionStr) {
 
 function isCliOutdated(cliVersion, pluginVersion) {
   var target = parseSemver(pluginVersion)
-  if (!target) return false
   var current = parseSemver(cliVersion)
-  if (!current) return true
+  if (!target || !current) return false
   for (var i = 0; i < 3; i++) {
     if (current[i] < target[i]) return true
     if (current[i] > target[i]) return false
@@ -469,6 +475,7 @@ if (typeof module !== "undefined") {
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
     parsePluginVersion: parsePluginVersion,
+    parseCliVersionOutput: parseCliVersionOutput,
     parseSemver: parseSemver,
     isCliOutdated: isCliOutdated,
     parseLiveStatus: parseLiveStatus,
