@@ -1057,6 +1057,7 @@ type SyncedFileSummary struct {
 
 // StatusReport is the structured payload emitted by `icloud-sync status --json`.
 type StatusReport struct {
+	Version           string                 `json:"version,omitempty"`
 	Configured        bool                   `json:"configured"`
 	ConfigPath        string                 `json:"config_path"`
 	ConfigError       string                 `json:"config_error,omitempty"`
@@ -1143,6 +1144,7 @@ func buildStatusReport(configPath string, limit int) StatusReport {
 	}
 
 	report := StatusReport{
+		Version:        Version,
 		ConfigPath:     cfgPath,
 		SessionPresent: icloud.HasCachedSession(""),
 		ServiceState:   systemd.GetServiceState(),
@@ -1269,7 +1271,7 @@ func newStatusCmd() *cobra.Command {
 			} else if report.ConfigError != "" {
 				fmt.Fprintf(tw, "Config status\tinvalid (%s)\n", sanitizeTerminal(report.ConfigError))
 			} else {
-				fmt.Fprintf(tw, "Config status\tnot initialized (run 'icloud-sync init')\n")
+				fmt.Fprintf(tw, "Config status\tnot initialized (run 'icloud-sync setup')\n")
 			}
 
 			sessState := "none"

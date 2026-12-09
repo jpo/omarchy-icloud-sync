@@ -232,6 +232,9 @@ func TestCLIStatusJSONAndActivityJSON(t *testing.T) {
 	if !report.Configured || report.AppleID != "alice@icloud.com" || report.TrackedFiles != 1 {
 		t.Fatalf("unexpected status report: %+v", report)
 	}
+	if report.Version != cli.Version {
+		t.Fatalf("expected status version %q, got %q", cli.Version, report.Version)
+	}
 	if report.Live == nil || report.Live.State != "idle" {
 		t.Fatalf("expected live status idle, got %+v", report.Live)
 	}

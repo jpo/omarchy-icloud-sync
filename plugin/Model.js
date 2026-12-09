@@ -56,6 +56,7 @@ function cleanPlainText(value, maxLen) {
 function defaultStatus() {
   return {
     ok: true,
+    cliVersion: "",
     configured: false,
     appleId: "",
     localDir: "",
@@ -225,6 +226,7 @@ function parseStatus(raw) {
     var lastRun = parseRun(parsed.last_run)
     return {
       ok: true,
+      cliVersion: cleanPlainText(parsed.version || "", 32),
       configured: parsed.configured === true,
       appleId: cleanPlainText(parsed.apple_id || "", 128),
       localDir: localDir,
@@ -296,6 +298,36 @@ function parseLogs(raw) {
   } catch (_e) {
     return []
   }
+}
+
+function parsePluginVersion(raw) {
+  var text = String(raw || "").trim()
+  if (text === "") return ""
+  try {
+    var parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object") return ""
+    return cleanPlainText(parsed.version || "", 32)
+  } catch (_e) {
+    return ""
+  }
+}
+
+function parseSemver(versionStr) {
+  var m = String(versionStr || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)/)
+  if (!m) return null
+  return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)]
+}
+
+function isCliOutdated(cliVersion, pluginVersion) {
+  var target = parseSemver(pluginVersion)
+  if (!target) return false
+  var current = parseSemver(cliVersion)
+  if (!current) return true
+  for (var i = 0; i < 3; i++) {
+    if (current[i] < target[i]) return true
+    if (current[i] > target[i]) return false
+  }
+  return false
 }
 
 function deriveOverallState(opts) {
@@ -436,6 +468,9 @@ if (typeof module !== "undefined") {
     joinLocalPath: joinLocalPath,
     defaultStatus: defaultStatus,
     parseStatus: parseStatus,
+    parsePluginVersion: parsePluginVersion,
+    parseSemver: parseSemver,
+    isCliOutdated: isCliOutdated,
     parseLiveStatus: parseLiveStatus,
     parseLogs: parseLogs,
     mergeFiles: mergeFiles,

@@ -11,6 +11,8 @@ Item {
   property var catalog: null
 
   property bool installed: true
+  property string cliVersion: ""
+  property string pluginVersion: ""
   property bool configured: false
   property string appleId: ""
   property string localDir: ""
@@ -32,6 +34,7 @@ Item {
   property int _desired: -1
   readonly property bool running: serviceState === "active"
   readonly property bool serviceNotInstalled: serviceState === "not-installed"
+  readonly property bool cliOutdated: hasLoaded && installed && pluginVersion !== "" && Model.isCliOutdated(cliVersion, pluginVersion)
   readonly property bool active: _desired === -1 ? running : (_desired === 1)
   readonly property bool busy: statusProcess.running || logsProcess.running || controlProcess.running
   readonly property string overallState: Model.deriveOverallState({
@@ -140,6 +143,7 @@ Item {
     }
     installed = true
     hasLoaded = true
+    cliVersion = parsed.cliVersion || ""
     configured = parsed.configured
     appleId = parsed.appleId
     localDir = parsed.localDir
@@ -225,18 +229,44 @@ Item {
   }
 
   function openSetup() {
+    if (cliOutdated) {
+      _runBootstrap("--upgrade --setup")
+      return
+    }
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " setup"])
   }
 
-  function openInstall() {
+  function _runBootstrap(extraArgs) {
     var scriptUrl = String(Qt.resolvedUrl("bootstrap.sh"))
     var scriptPath = scriptUrl.indexOf("file://") === 0 ? decodeURIComponent(scriptUrl.substring(7)) : scriptUrl
     if (scriptPath === "") return
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "bash " + Model.shellQuote(scriptPath)])
+    var cmd = "bash " + Model.shellQuote(scriptPath)
+    if (extraArgs && extraArgs !== "") cmd += " " + extraArgs
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", cmd])
+  }
+
+  function openInstall() {
+    _runBootstrap("")
+  }
+
+  function openUpgrade() {
+    _runBootstrap("--upgrade")
   }
 
   function openLiveLogs() {
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " service logs -f"])
+  }
+
+  // Read the plugin's own version from manifest.json once to detect CLI/plugin version mismatches.
+  FileView {
+    id: manifestFile
+    path: {
+      var u = String(Qt.resolvedUrl("../manifest.json"))
+      return u.indexOf("file://") === 0 ? decodeURIComponent(u.substring(7)) : u
+    }
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.pluginVersion = Model.parsePluginVersion(text())
   }
 
   // Watch status.json reactively so daemon state changes appear immediately with zero polling.
