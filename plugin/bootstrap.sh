@@ -1,18 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Interactive, SHA-256-verified installer for the icloud-sync CLI binary.
-# Uses fixed GitHub Releases URLs for jpo/omarchy-icloud-sync and launches `icloud-sync setup`.
+# Interactive, SHA-256-verified installer and updater for the icloud-sync CLI binary.
+# Uses fixed GitHub Releases URLs for jpo/omarchy-icloud-sync (no Go toolchain required).
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST_PATH="${SCRIPT_DIR}/../manifest.json"
 INSTALL_DIR="${HOME}/.local/bin"
 INSTALL_PATH="${INSTALL_DIR}/icloud-sync"
+CONFIG_PATH="${XDG_CONFIG_HOME:-${HOME}/.config}/icloud-sync/config.toml"
 
-if [[ -x "${INSTALL_PATH}" ]] || command -v icloud-sync >/dev/null 2>&1; then
-  BIN="$(command -v icloud-sync 2>/dev/null || echo "${INSTALL_PATH}")"
-  echo "icloud-sync is already installed at ${BIN}."
-  exec "${BIN}" setup
+UPGRADE_MODE=0
+FORCE_SETUP=0
+for arg in "$@"; do
+  case "${arg}" in
+    --upgrade) UPGRADE_MODE=1 ;;
+    --setup) FORCE_SETUP=1 ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      exit 2
+      ;;
+  esac
+done
+
+VERSION=""
+if [[ -f "${MANIFEST_PATH}" ]]; then
+  VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "${MANIFEST_PATH}" | head -n 1)"
+fi
+if [[ -z "${VERSION}" ]]; then
+  echo "Could not determine plugin version from ${MANIFEST_PATH}." >&2
+  exit 1
+fi
+
+EXISTING_BIN=""
+if [[ -x "${INSTALL_PATH}" ]]; then
+  EXISTING_BIN="${INSTALL_PATH}"
+elif command -v icloud-sync >/dev/null 2>&1; then
+  EXISTING_BIN="$(command -v icloud-sync)"
+fi
+
+INSTALLED_VERSION=""
+if [[ -n "${EXISTING_BIN}" ]]; then
+  INSTALLED_VERSION="$("${EXISTING_BIN}" version 2>/dev/null | sed -n 's/^icloud-sync[[:space:]]\+\([0-9][0-9.]*\).*/\1/p' | head -n 1 || true)"
+fi
+
+version_lt() {
+  local a="$1" b="$2"
+  [[ -z "${a}" ]] && return 0
+  [[ "${a}" == "${b}" ]] && return 1
+  local oldest
+  oldest="$(printf '%s\n%s\n' "${a}" "${b}" | sort -V | head -n 1)"
+  [[ "${oldest}" == "${a}" ]]
+}
+
+if [[ -n "${EXISTING_BIN}" ]] && (( UPGRADE_MODE == 0 )); then
+  if ! version_lt "${INSTALLED_VERSION}" "${VERSION}"; then
+    echo "icloud-sync v${INSTALLED_VERSION} is already installed at ${EXISTING_BIN}."
+    exec "${EXISTING_BIN}" setup
+  fi
+  UPGRADE_MODE=1
 fi
 
 case "$(uname -m)" in
@@ -24,22 +70,32 @@ case "$(uname -m)" in
     ;;
 esac
 
-VERSION=""
-if [[ -f "${MANIFEST_PATH}" ]]; then
-  VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9.]*\)".*/\1/p' "${MANIFEST_PATH}" | head -n 1)"
-fi
-if [[ -z "${VERSION}" ]]; then
-  echo "Could not determine plugin version from ${MANIFEST_PATH}." >&2
-  exit 1
-fi
-
 ARCHIVE="omarchy-icloud-sync_v${VERSION}_linux_${ARCH}.tar.gz"
 BASE_URL="https://github.com/jpo/omarchy-icloud-sync/releases/download/v${VERSION}"
 ARCHIVE_URL="${BASE_URL}/${ARCHIVE}"
 SUMS_URL="${BASE_URL}/SHA256SUMS"
 
-echo "iCloud Drive CLI Installer"
-echo "--------------------------"
+if (( UPGRADE_MODE == 1 )); then
+  echo "iCloud Drive CLI Updater"
+  echo "------------------------"
+  if [[ -n "${INSTALLED_VERSION}" ]]; then
+    echo "Current version: v${INSTALLED_VERSION} (${EXISTING_BIN})"
+  elif [[ -n "${EXISTING_BIN}" ]]; then
+    echo "Current binary:  ${EXISTING_BIN}"
+  fi
+  echo "Target version:  v${VERSION} (${ARCH})"
+  if [[ -n "${EXISTING_BIN}" && "${EXISTING_BIN}" != "${INSTALL_PATH}" && ! -w "${EXISTING_BIN}" ]]; then
+    echo
+    echo "Note: ${EXISTING_BIN} appears to be managed by your system package manager."
+    echo "You can update it via AUR (e.g. 'yay -Syu omarchy-icloud-sync'), or continue below"
+    echo "to install v${VERSION} into ${INSTALL_PATH} instead."
+  fi
+else
+  echo "iCloud Drive CLI Installer"
+  echo "--------------------------"
+fi
+
+echo
 echo "This will download the verified icloud-sync v${VERSION} (${ARCH}) release from GitHub:"
 echo "  ${ARCHIVE_URL}"
 echo "and install it to:"
@@ -72,7 +128,17 @@ echo "Verifying SHA-256 checksum..."
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}" icloud-sync
 install -Dm755 "${TMP_DIR}/icloud-sync" "${INSTALL_PATH}"
-echo "Installed icloud-sync to ${INSTALL_PATH}."
-echo
+echo "Installed icloud-sync v${VERSION} to ${INSTALL_PATH}."
 
-exec "${INSTALL_PATH}" setup
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet icloud-sync.service 2>/dev/null; then
+  echo "Restarting icloud-sync background service..."
+  systemctl --user restart icloud-sync.service || true
+fi
+
+if (( FORCE_SETUP == 1 )) || [[ ! -f "${CONFIG_PATH}" ]]; then
+  echo
+  exec "${INSTALL_PATH}" setup
+fi
+
+echo
+echo "Updated icloud-sync to v${VERSION}!"

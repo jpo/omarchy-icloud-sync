@@ -140,3 +140,18 @@ test("runSummary and relativeTime format concisely", () => {
   const run = { finishedAt: 1700000200, uploaded: 3, downloaded: 1, conflicts: 0, errors: 0 }
   assert.equal(Model.runSummary(run, nowMs), "2m ago · ↑3 ↓1")
 })
+
+test("parsePluginVersion and isCliOutdated detect older CLI binaries accurately", () => {
+  assert.equal(Model.parsePluginVersion('{"version":"0.4.0"}'), "0.4.0")
+  assert.equal(Model.parsePluginVersion("not json"), "")
+  // Older CLI builds (<= 0.3.2) omit version from status --json
+  assert.equal(Model.isCliOutdated("", "0.4.0"), true)
+  assert.equal(Model.isCliOutdated("0.3.2", "0.4.0"), true)
+  assert.equal(Model.isCliOutdated("0.4.0", "0.4.1"), true)
+  // Same, newer, or local dev builds of same version should not prompt
+  assert.equal(Model.isCliOutdated("0.4.0", "0.4.0"), false)
+  assert.equal(Model.isCliOutdated("0.4.0-dev", "0.4.0"), false)
+  assert.equal(Model.isCliOutdated("0.4.0-1-gabcdef-dirty", "0.4.0"), false)
+  assert.equal(Model.isCliOutdated("0.5.0", "0.4.0"), false)
+  assert.equal(Model.isCliOutdated("0.3.2", ""), false)
+})

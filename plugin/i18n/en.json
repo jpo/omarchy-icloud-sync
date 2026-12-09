@@ -34,6 +34,8 @@
   "action.enableDaemonHelp": "Install and start automatic sync at login",
   "action.notInstalled": "Install iCloud Drive CLI",
   "action.notInstalledHelp": "Download verified binary and run guided setup",
+  "action.updateCli": "Update iCloud Drive CLI",
+  "action.updateCliHelp": "Update binary to v%1 to match the bar plugin",
   "info.lastSync": "Last sync",
   "info.tracked": "Tracked",
   "info.authSession": "2FA session",

@@ -34,17 +34,27 @@ Two-way **iCloud Drive** sync CLI (`icloud-sync`), `systemd --user` background d
 
 ## Installation
 
-### Option 1: Prebuilt binary (GitHub Releases)
+### Option 1: Omarchy Bar Plugin (Recommended — no Go required)
+
+Add the plugin in Omarchy:
+
+```bash
+omarchy plugin add https://github.com/jpo/omarchy-icloud-sync.git --enable
+```
+
+Then click the **iCloud Drive** icon in your top bar and choose **Install iCloud Drive CLI**. The plugin downloads the SHA-256-verified prebuilt binary for your architecture (`amd64`/`arm64`) to `~/.local/bin/icloud-sync` and immediately launches the guided `icloud-sync setup` wizard.
+
+### Option 2: Prebuilt binary (GitHub Releases)
 
 Download the latest `linux-amd64` or `linux-arm64` archive from [GitHub Releases](https://github.com/jpo/omarchy-icloud-sync/releases) and install `icloud-sync` to `~/.local/bin/icloud-sync`.
 
-### Option 2: `go install` (requires Go 1.26+)
+### Option 3: `go install` (requires Go 1.26+)
 
 ```bash
 go install github.com/jpo/omarchy-icloud-sync/cmd/icloud-sync@latest
 ```
 
-### Option 3: Build from source
+### Option 4: Build from source
 
 ```bash
 git clone https://github.com/jpo/omarchy-icloud-sync.git
@@ -143,21 +153,21 @@ This repository is also a directly installable Omarchy shell plugin ([`manifest.
 
 ### Dependencies
 
-- **Required**: Omarchy 4.5 / 4.6+ shell (`omarchy-shell`) and the `icloud-sync` CLI binary in your `PATH` (or `~/.local/bin/icloud-sync`). Installing the bar plugin via `omarchy plugin add` only installs the QML widget — install the `icloud-sync` binary using one of the [Installation](#installation) options above and complete `icloud-sync init` + `icloud-sync login`.
-- **Optional**: [`1password-cli`](https://developer.1password.com/docs/cli/) (`op`) for fetching your Apple ID password via `password_ref = "op://..."` during `login`/`reauth`, and `libnotify` (`notify-send`) for desktop notifications.
+- **Required**: Omarchy 4.5 / 4.6+ shell (`omarchy-shell`) and the `icloud-sync` CLI binary in your `PATH` (or `~/.local/bin/icloud-sync`). If you add the plugin via `omarchy plugin add` without the CLI installed (and without Go), clicking the bar icon offers a one-click verified binary installer and launches `icloud-sync setup`. When the plugin is later updated via `omarchy plugin update`, the panel also detects an older CLI binary and offers a one-click update.
+- **Optional**: [`1password-cli`](https://developer.1password.com/docs/cli/) (`op`) for automatic Apple ID lookup and password retrieval during `setup`/`login`/`reauth`, and `libnotify` (`notify-send`) for desktop notifications.
 
 ### Installing the Plugin
 
-Install the plugin either from the bundled CLI binary (recommended for AUR / GitHub Release installs):
-
-```bash
-icloud-sync plugin install --enable
-```
-
-Or directly via Omarchy's native git plugin manager (after installing the `icloud-sync` CLI binary):
+Install directly via Omarchy's native git plugin manager (no Go required — click the bar icon afterward to install the prebuilt CLI and run guided setup):
 
 ```bash
 omarchy plugin add https://github.com/jpo/omarchy-icloud-sync.git --enable
+```
+
+Or install the bundled plugin from an existing CLI binary (recommended for AUR / GitHub Release CLI installs):
+
+```bash
+icloud-sync plugin install --enable
 ```
 
 ## Uninstall
