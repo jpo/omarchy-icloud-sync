@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -23,7 +22,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jpo/omarchy-icloud-sync/internal/config"
-	"github.com/jpo/omarchy-icloud-sync/internal/models"
 )
 
 const (
@@ -703,49 +701,4 @@ func (s *Session) Do(ctx context.Context, method, rawURL string, opts RequestOpt
 func (s *Session) DoStream(ctx context.Context, method, rawURL string, opts RequestOptions) (*http.Response, error) {
 	opts.Timeout = 0
 	return s.Do(ctx, method, rawURL, opts)
-}
-
-// Is1PasswordAvailable returns true if the 1Password CLI (`op`) is installed on PATH.
-func Is1PasswordAvailable() bool {
-	_, err := exec.LookPath("op")
-	return err == nil
-}
-
-// ReadPasswordFrom1Password fetches the Apple ID password on-demand via `op read <op://...>`.
-func ReadPasswordFrom1Password(ctx context.Context, passwordRef string) (string, error) {
-	ref := strings.TrimSpace(passwordRef)
-	if !strings.HasPrefix(ref, "op://") {
-		return "", fmt.Errorf("%w: password_ref must be a 1Password secret reference starting with 'op://'", models.ErrICloudSync)
-	}
-	for _, r := range ref {
-		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("%w: password_ref contains invalid control characters", models.ErrICloudSync)
-		}
-	}
-	opBin, err := exec.LookPath("op")
-	if err != nil {
-		return "", fmt.Errorf("%w: 1Password CLI ('op') not found on PATH; install 1Password CLI or use --prompt-password", models.ErrICloudSync)
-	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(cmdCtx, opBin, "read", "--no-newline", "--", ref)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("%w: timed out waiting for 1Password CLI ('op read') authorization", models.ErrICloudSync)
-		}
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = err.Error()
-		}
-		return "", fmt.Errorf("%w: 1Password CLI failed to read %q: %s", models.ErrICloudSync, ref, errMsg)
-	}
-	password := strings.TrimRight(stdout.String(), "\r\n")
-	if password == "" {
-		return "", fmt.Errorf("%w: 1Password secret at %q was empty", models.ErrICloudSync, ref)
-	}
-	return password, nil
 }

@@ -19,6 +19,7 @@ install-plugin:
 	install -Dm644 plugin/Panel.qml $(PLUGIN_DIR)/plugin/Panel.qml
 	install -Dm644 plugin/Service.qml $(PLUGIN_DIR)/plugin/Service.qml
 	install -Dm644 plugin/Model.js $(PLUGIN_DIR)/plugin/Model.js
+	install -Dm755 plugin/bootstrap.sh $(PLUGIN_DIR)/plugin/bootstrap.sh
 	install -Dm644 plugin/i18n/en.json $(PLUGIN_DIR)/plugin/i18n/en.json
 
 validate-plugin:

@@ -54,6 +54,14 @@ make install   # builds and installs to ~/.local/bin/icloud-sync
 
 ## Quick Start
 
+Run the guided onboarding wizard to configure your Apple ID, optionally auto-pick your 1Password item, sign in with 2FA, and enable automatic background syncing in one step:
+
+```bash
+icloud-sync setup
+```
+
+Or run the individual steps manually:
+
 ```bash
 # 1. Interactive configuration (~/.config/icloud-sync/config.toml)
 icloud-sync init
@@ -111,6 +119,7 @@ You can also place a `.icloudignore` file in your `local_dir` (one glob pattern 
 
 | Command | Description |
 | --- | --- |
+| `icloud-sync setup` | Guided step-by-step setup wizard (config, 1Password picker, 2FA sign-in, and background daemon) |
 | `icloud-sync init` | Create or update `~/.config/icloud-sync/config.toml` |
 | `icloud-sync login [--refresh] [--sms]` | Authenticate with Apple ID + 2FA and cache trusted session |
 | `icloud-sync reauth [--sms]` | Refresh 2FA session (~every 30 days) via 1Password or prompt and nudge daemon |
@@ -130,7 +139,7 @@ This repository is also a directly installable Omarchy shell plugin ([`manifest.
 
 - **Live bar indicator**: Up to date, actively syncing, paused, or urgent alert on 2FA expiration / sync error.
 - **Reactive updates**: Watches `~/.local/state/icloud-sync/status.json` via `FileView` so status updates immediately when the daemon or CLI syncs without polling.
-- **Keyboard-driven panel**: Pause/resume daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
+- **Keyboard-driven panel**: Pause/resume (or one-click enable) daemon toggle (`p`), *Sync now* (`s`), *Open folder* (`o`), *Configure / Setup* (`c`), *Tail logs* (`l`), *Refresh* (`r`), summary stats, a **Files** tab (`1`) with recently synced files (Enter/click opens in Folio), and a **Logs** tab (`2`) with recent service logs.
 
 ### Dependencies
 

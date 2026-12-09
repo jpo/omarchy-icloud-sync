@@ -26,6 +26,7 @@ func TestInstallAndUninstallPlugin(t *testing.T) {
 		filepath.Join("plugin", "Panel.qml"),
 		filepath.Join("plugin", "Service.qml"),
 		filepath.Join("plugin", "Model.js"),
+		filepath.Join("plugin", "bootstrap.sh"),
 		filepath.Join("plugin", "i18n", "en.json"),
 	}
 	for _, rel := range expectedFiles {

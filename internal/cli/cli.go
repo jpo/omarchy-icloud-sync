@@ -145,23 +145,56 @@ func promptLine(in *bufio.Reader, out io.Writer, label, def string) (string, err
 	return val, nil
 }
 
-func readPasswordPrompt(out io.Writer, prompt string) (string, error) {
+func readPasswordPrompt(in *bufio.Reader, rawIn io.Reader, out io.Writer, prompt string) (string, error) {
 	fmt.Fprint(out, prompt)
-	fd := int(os.Stdin.Fd())
-	if term.IsTerminal(fd) {
-		pw, err := term.ReadPassword(fd)
+	if f, ok := rawIn.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		pw, err := term.ReadPassword(int(f.Fd()))
 		fmt.Fprintln(out)
 		if err != nil {
 			return "", err
 		}
 		return string(pw), nil
 	}
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
+	if in == nil {
+		in = bufio.NewReader(rawIn)
+	}
+	line, err := in.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// ensureLocalDirSafe creates localDir unless state.db already tracks synced items
+// (or exists and cannot be read/verified); fails closed to protect the missing-root guard.
+func ensureLocalDirSafe(out io.Writer, localDir string) {
+	shouldCreateDir := true
+	if _, statErr := os.Stat(localDir); errors.Is(statErr, os.ErrNotExist) {
+		dbPath := config.GetStateDBPath()
+		if _, dbErr := os.Stat(dbPath); dbErr == nil {
+			st, openErr := state.Open(dbPath)
+			if openErr != nil {
+				shouldCreateDir = false
+				fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be opened (%v); refusing to recreate an empty directory.\n", localDir, openErr)
+			} else {
+				files, folders, countErr := st.CountItems()
+				_ = st.Close()
+				if countErr != nil {
+					shouldCreateDir = false
+					fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be read (%v); refusing to recreate an empty directory.\n", localDir, countErr)
+				} else if (files + folders) > 0 {
+					shouldCreateDir = false
+					fmt.Fprintf(out, "Warning: local_dir %s does not exist while state.db tracks %d item(s); refusing to recreate an empty directory.\n", localDir, files+folders)
+				}
+			}
+		} else if !errors.Is(dbErr, os.ErrNotExist) {
+			shouldCreateDir = false
+			fmt.Fprintf(out, "Warning: local_dir %s does not exist and state.db could not be checked (%v); refusing to recreate an empty directory.\n", localDir, dbErr)
+		}
+	}
+	if shouldCreateDir {
+		_ = os.MkdirAll(localDir, 0o755)
+	}
 }
 
 // NewRootCmd builds the icloud-sync Cobra command tree.
@@ -175,6 +208,7 @@ func NewRootCmd() *cobra.Command {
 
 	root.AddCommand(
 		newVersionCmd(),
+		newSetupCmd(),
 		newInitCmd(),
 		newLoginCmd(),
 		newReauthCmd(),
@@ -321,37 +355,9 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid configuration: %w", err)
 			}
-			// Never recreate a missing local_dir if state.db already tracks synced items
-			// (or exists and cannot be read/verified); fail closed to protect the missing-root guard.
-			shouldCreateDir := true
-			if _, statErr := os.Stat(cfg.LocalDir); errors.Is(statErr, os.ErrNotExist) {
-				dbPath := config.GetStateDBPath()
-				if _, dbErr := os.Stat(dbPath); dbErr == nil {
-					st, openErr := state.Open(dbPath)
-					if openErr != nil {
-						shouldCreateDir = false
-						fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be opened (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, openErr)
-					} else {
-						files, folders, countErr := st.CountItems()
-						_ = st.Close()
-						if countErr != nil {
-							shouldCreateDir = false
-							fmt.Fprintf(out, "Warning: local_dir %s does not exist and existing state.db could not be read (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, countErr)
-						} else if (files + folders) > 0 {
-							shouldCreateDir = false
-							fmt.Fprintf(out, "Warning: local_dir %s does not exist while state.db tracks %d item(s); refusing to recreate an empty directory.\n", cfg.LocalDir, files+folders)
-						}
-					}
-				} else if !errors.Is(dbErr, os.ErrNotExist) {
-					shouldCreateDir = false
-					fmt.Fprintf(out, "Warning: local_dir %s does not exist and state.db could not be checked (%v); refusing to recreate an empty directory.\n", cfg.LocalDir, dbErr)
-				}
-			}
-			if shouldCreateDir {
-				_ = os.MkdirAll(cfg.LocalDir, 0o755)
-			}
+			ensureLocalDirSafe(out, cfg.LocalDir)
 			fmt.Fprintf(out, "Saved configuration to %s\n", saved)
-			fmt.Fprintln(out, "Next step: run 'icloud-sync login' to authenticate with Apple ID + 2FA.")
+			fmt.Fprintln(out, "Next step: run 'icloud-sync login' to authenticate with Apple ID + 2FA (or run 'icloud-sync setup' for the full guided wizard).")
 			return nil
 		},
 	}
@@ -368,27 +374,40 @@ func newInitCmd() *cobra.Command {
 }
 
 func performLogin(cmd *cobra.Command, cfg config.SyncConfig, refresh, promptPassword, passwordStdin, useSMS bool) error {
+	reader := bufio.NewReader(cmd.InOrStdin())
+	return performLoginWithReader(cmd, cfg, reader, refresh, promptPassword, passwordStdin, useSMS)
+}
+
+func performLoginWithReader(cmd *cobra.Command, cfg config.SyncConfig, reader *bufio.Reader, refresh, promptPassword, passwordStdin, useSMS bool) error {
 	out := cmd.OutOrStdout()
 	if cfg.AppleID == "" {
-		return errors.New("apple_id is empty. Run 'icloud-sync init' first")
+		return errors.New("apple_id is empty. Run 'icloud-sync setup' first")
 	}
 
 	ctx := cmd.Context()
-	reader := bufio.NewReader(cmd.InOrStdin())
+	if reader == nil {
+		reader = bufio.NewReader(cmd.InOrStdin())
+	}
 	var password string
 	if passwordStdin {
 		line, _ := reader.ReadString('\n')
 		password = strings.TrimRight(line, "\r\n")
 	} else if !promptPassword && cfg.PasswordRef != "" {
-		fmt.Fprintf(out, "Fetching password from 1Password (%s)...\n", cfg.PasswordRef)
-		pw, err := icloud.ReadPasswordFrom1Password(ctx, cfg.PasswordRef)
+		fmt.Fprintf(out, "Fetching password from 1Password (%s)...\n", sanitizeTerminal(cfg.PasswordRef))
+		pw, err := opReadPasswordFn(ctx, cfg.PasswordRef)
 		if err != nil {
-			return err
+			fmt.Fprintf(out, "\n1Password lookup failed:\n  %s\n\n", sanitizeTerminal(icloud.Diagnose1PasswordError(err)))
+			fallback, pErr := promptYesNo(reader, out, "Enter your Apple ID password manually instead?", true)
+			if pErr != nil || !fallback {
+				return err
+			}
+			fmt.Fprintln(out, "Tip: Run 'icloud-sync setup' anytime to update or clear your 1Password reference.")
+		} else {
+			password = pw
 		}
-		password = pw
 	}
 	if password == "" {
-		pw, err := readPasswordPrompt(out, fmt.Sprintf("Apple ID password for %s: ", cfg.AppleID))
+		pw, err := readPasswordPrompt(reader, cmd.InOrStdin(), out, fmt.Sprintf("Apple ID password for %s: ", cfg.AppleID))
 		if err != nil {
 			return err
 		}
@@ -1241,7 +1260,7 @@ func newStatusCmd() *cobra.Command {
 				if report.PasswordRef != "" {
 					opState := "op CLI not found"
 					if report.OnePasswordReady {
-						opState = "op CLI ready"
+						opState = "op CLI installed"
 					}
 					fmt.Fprintf(tw, "1Password secret\t%s (%s)\n", report.PasswordRef, opState)
 				} else {
@@ -1467,10 +1486,35 @@ func newServiceCmd() *cobra.Command {
 	logsCmd.Flags().BoolVarP(&follow, "follow", "f", false, "Follow log output")
 	logsCmd.Flags().BoolVar(&asJSON, "json", false, "Emit structured JSON log entries")
 
+	startCmd := &cobra.Command{
+		Use:   "start",
+		Short: "Start the systemd --user service (installs it automatically if not yet installed).",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if serviceStateFn() == "not-installed" {
+				unitPath, err := serviceInstallFn(true, "")
+				if err != nil {
+					return fmt.Errorf("failed to install and start service: %w", err)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Installed and started systemd user service: %s\n", unitPath)
+				return nil
+			}
+			res := serviceActionFn("start")
+			if res.ExitCode != 0 {
+				msg := strings.TrimSpace(res.Stderr)
+				if msg == "" {
+					msg = "failed to start service"
+				}
+				return &ExitError{Code: res.ExitCode, Err: errors.New(msg)}
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "Service started.")
+			return nil
+		},
+	}
+
 	svc.AddCommand(
 		installCmd,
 		uninstallCmd,
-		makeActionCmd("start", "Start the systemd --user service.", "Service started."),
+		startCmd,
 		makeActionCmd("stop", "Stop the systemd --user service.", "Service stopped."),
 		makeActionCmd("restart", "Restart the systemd --user service.", "Service restarted."),
 		syncNowCmd,

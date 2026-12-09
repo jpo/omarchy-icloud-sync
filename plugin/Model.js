@@ -306,7 +306,10 @@ function deriveOverallState(opts) {
   if (liveState === "auth_required" || (opts.lastRunStatus === "auth_required") || !opts.sessionPresent) {
     return "auth_required"
   }
-  if (!opts.active) return "paused"
+  if (!opts.active) {
+    if (opts.serviceState === "not-installed") return "not_enabled"
+    return "paused"
+  }
   if (liveState === "error" || opts.lastRunStatus === "error") return "error"
   return "idle"
 }
@@ -314,7 +317,7 @@ function deriveOverallState(opts) {
 function barGlyph(overallState) {
   if (overallState === "syncing") return "󰘿"
   if (overallState === "auth_required" || overallState === "error") return "󰧠"
-  if (overallState === "paused" || overallState === "not_configured" || overallState === "not_installed") return "󰅤"
+  if (overallState === "paused" || overallState === "not_enabled" || overallState === "not_configured" || overallState === "not_installed") return "󰅤"
   return "󰅠"
 }
 
