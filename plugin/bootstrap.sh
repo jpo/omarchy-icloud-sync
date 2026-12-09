@@ -61,19 +61,35 @@ if [[ -n "${EXISTING_BIN}" ]] && (( UPGRADE_MODE == 0 )); then
   UPGRADE_MODE=1
 fi
 
+PINNED_VERSION="0.4.2"
+if [[ "${VERSION}" != "${PINNED_VERSION}" ]]; then
+  echo "Refusing to install: manifest version v${VERSION} does not match pinned release checksums for v${PINNED_VERSION}." >&2
+  exit 1
+fi
+
 case "$(uname -m)" in
-  x86_64|amd64) ARCH="amd64" ;;
-  aarch64|arm64) ARCH="arm64" ;;
+  x86_64|amd64)
+    ARCH="amd64"
+    EXPECTED_SHA256="238724534e2ea86b6e45534e2d68efc36d3292f0e47d91a09e55f00084658ae9"
+    ;;
+  aarch64|arm64)
+    ARCH="arm64"
+    EXPECTED_SHA256="5526db3d5c17cf9ca714562bc83b0d5d39732ea9c8f79eab247bb6fb4f0d4bcf"
+    ;;
   *)
     echo "Unsupported architecture: $(uname -m)" >&2
     exit 1
     ;;
 esac
 
+if [[ ! "${EXPECTED_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "Refusing to install: v${VERSION} (${ARCH}) does not have a pinned SHA-256 digest." >&2
+  exit 1
+fi
+
 ARCHIVE="omarchy-icloud-sync_v${VERSION}_linux_${ARCH}.tar.gz"
 BASE_URL="https://github.com/jpo/omarchy-icloud-sync/releases/download/v${VERSION}"
 ARCHIVE_URL="${BASE_URL}/${ARCHIVE}"
-SUMS_URL="${BASE_URL}/SHA256SUMS"
 
 if (( UPGRADE_MODE == 1 )); then
   echo "iCloud Drive CLI Updater"
@@ -117,14 +133,8 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 echo "Downloading ${ARCHIVE}..."
 curl --proto '=https' --tlsv1.2 -fsSL --max-time 60 -o "${TMP_DIR}/${ARCHIVE}" "${ARCHIVE_URL}"
 
-echo "Downloading SHA256SUMS..."
-curl --proto '=https' --tlsv1.2 -fsSL --max-time 30 -o "${TMP_DIR}/SHA256SUMS" "${SUMS_URL}"
-
-echo "Verifying SHA-256 checksum..."
-(
-  cd "${TMP_DIR}"
-  grep -F "  ${ARCHIVE}" SHA256SUMS | sha256sum -c -
-)
+echo "Verifying SHA-256 checksum against pinned digest..."
+printf '%s  %s\n' "${EXPECTED_SHA256}" "${TMP_DIR}/${ARCHIVE}" | sha256sum -c -
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}" icloud-sync
 install -Dm755 "${TMP_DIR}/icloud-sync" "${INSTALL_PATH}"
