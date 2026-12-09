@@ -31,6 +31,7 @@ Item {
 
   property int _desired: -1
   readonly property bool running: serviceState === "active"
+  readonly property bool serviceNotInstalled: serviceState === "not-installed"
   readonly property bool active: _desired === -1 ? running : (_desired === 1)
   readonly property bool busy: statusProcess.running || logsProcess.running || controlProcess.running
   readonly property string overallState: Model.deriveOverallState({
@@ -39,6 +40,7 @@ Item {
     liveState: liveState,
     lastRunStatus: lastRun ? lastRun.status : "",
     sessionPresent: sessionPresent,
+    serviceState: serviceState,
     active: active
   })
   readonly property bool syncing: overallState === "syncing"
@@ -171,12 +173,29 @@ Item {
     }
   }
 
+  function enableService() {
+    if (!installed || controlProcess.running) return
+    _desired = 1
+    _controlOutput = ""
+    _controlError = ""
+    lastError = ""
+    actionStatus = tr("status.enablingService", "Enabling background sync…")
+    actionStatusTimer.restart()
+    controlProcess.command = [cliBinary, "service", "install", "--enable"]
+    controlProcess.running = true
+  }
+
   function toggleService() {
     if (!installed || controlProcess.running) return
     var nextActive = !active
+    if (nextActive && serviceNotInstalled) {
+      enableService()
+      return
+    }
     _desired = nextActive ? 1 : 0
     _controlOutput = ""
     _controlError = ""
+    lastError = ""
     controlProcess.command = [cliBinary, "service", nextActive ? "start" : "stop"]
     controlProcess.running = true
   }
@@ -206,7 +225,14 @@ Item {
   }
 
   function openSetup() {
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " init"])
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.shellQuote(cliBinary) + " setup"])
+  }
+
+  function openInstall() {
+    var scriptUrl = String(Qt.resolvedUrl("bootstrap.sh"))
+    var scriptPath = scriptUrl.indexOf("file://") === 0 ? decodeURIComponent(scriptUrl.substring(7)) : scriptUrl
+    if (scriptPath === "") return
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", "bash " + Model.shellQuote(scriptPath)])
   }
 
   function openLiveLogs() {
@@ -329,9 +355,10 @@ Item {
       var stdout = Model.cleanPlainText(String(controlStdout.text || root._controlOutput || ""), 160)
       if (exitCode !== 0) {
         root._desired = -1
+        root.actionStatus = ""
         root.lastError = stderr || stdout || root.tr("status.commandFailed", "Service command failed")
-        root.actionStatus = root.lastError
-        actionStatusTimer.restart()
+      } else {
+        root.lastError = ""
       }
       settleTimer.ticks = 0
       settleTimer.restart()

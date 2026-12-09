@@ -127,9 +127,12 @@ test("deriveOverallState handles all UI states", () => {
   assert.equal(Model.deriveOverallState({ installed: true, configured: false }), "not_configured")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, liveState: "syncing" }), "syncing")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: false, active: true }), "auth_required")
+  assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: false, serviceState: "not-installed" }), "not_enabled")
+  assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: false, serviceState: "inactive" }), "paused")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: false }), "paused")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: true, liveState: "error" }), "error")
   assert.equal(Model.deriveOverallState({ installed: true, configured: true, sessionPresent: true, active: true, liveState: "idle" }), "idle")
+  assert.equal(Model.barGlyph("not_enabled"), "󰅤")
 })
 
 test("runSummary and relativeTime format concisely", () => {
