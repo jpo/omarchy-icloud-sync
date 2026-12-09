@@ -65,9 +65,11 @@ Item {
   readonly property string statusFilePath: stateHome + "/icloud-sync/status.json"
   property string cliBinary: "icloud-sync"
   property bool _triedLocalBin: false
+  property bool _versionProbed: false
 
   property string _statusOutput: ""
   property string _statusError: ""
+  property string _versionOutput: ""
   property string _logsOutput: ""
   property string _logsError: ""
   property string _controlOutput: ""
@@ -143,7 +145,17 @@ Item {
     }
     installed = true
     hasLoaded = true
-    cliVersion = parsed.cliVersion || ""
+    if (parsed.cliVersion && parsed.cliVersion !== "") {
+      cliVersion = parsed.cliVersion
+      _versionProbed = true
+    } else if (!_versionProbed && !versionProcess.running) {
+      // Older CLI releases (e.g. v0.3.2 / v0.4.0) omit `version` from `status --json`;
+      // fall back once to `icloud-sync version` so matching versions are never flagged outdated.
+      _versionProbed = true
+      _versionOutput = ""
+      versionProcess.command = [cliBinary, "version"]
+      versionProcess.running = true
+    }
     configured = parsed.configured
     appleId = parsed.appleId
     localDir = parsed.localDir
@@ -246,10 +258,12 @@ Item {
   }
 
   function openInstall() {
+    _versionProbed = false
     _runBootstrap("")
   }
 
   function openUpgrade() {
+    _versionProbed = false
     _runBootstrap("--upgrade")
   }
 
@@ -358,6 +372,19 @@ Item {
         root.hasLoaded = true
       }
       if (root._refreshPending) root.refresh(root.panelOpen)
+    }
+  }
+
+  Process {
+    id: versionProcess
+    running: false
+    command: []
+    stdout: StdioCollector { id: versionStdout; waitForEnd: true; onStreamFinished: root._versionOutput = text }
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        var ver = Model.parseCliVersionOutput(String(versionStdout.text || root._versionOutput || ""))
+        if (ver !== "") root.cliVersion = ver
+      }
     }
   }
 
