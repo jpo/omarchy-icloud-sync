@@ -644,10 +644,11 @@ func (l *SyncLock) Release() {
 
 // SyncOptions configures a SyncEngine.RunSync pass.
 type SyncOptions struct {
-	DryRun     bool
-	FullScan   bool
-	RebindRoot bool
-	Progress   *SyncProgress
+	DryRun             bool
+	FullScan           bool
+	RebindRoot         bool
+	Progress           *SyncProgress
+	SkipRunRecordOnErr func(error) bool
 }
 
 var errRootIdentityChanged = fmt.Errorf("%w: local sync root identity changed", models.ErrICloudSync)
@@ -1044,7 +1045,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 	startedAt := nowUnixFloat()
 	if !opts.DryRun {
 		defer func() {
-			e.recordRunSummary(startedAt, res, retErr)
+			e.recordRunSummary(startedAt, res, retErr, opts.SkipRunRecordOnErr)
 		}()
 	}
 	localDir := e.Config.LocalDir
@@ -2727,7 +2728,7 @@ func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem
 	return e.State.UpdateFolderCache(fps, dirty)
 }
 
-func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, runErr error) {
+func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, runErr error, skipRunRecordOnErr func(error) bool) {
 	if result == nil {
 		result = &models.SyncResult{}
 	}
@@ -2754,18 +2755,21 @@ func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, 
 		errParts = append(errParts, fmt.Sprintf("%s: %s", item.RelPath, item.Message))
 	}
 	finishedAt := nowUnixFloat()
-	_ = e.State.RecordRun(state.SyncRunInfo{
-		StartedAt:     startedAt,
-		FinishedAt:    finishedAt,
-		Status:        status,
-		Uploaded:      len(result.Uploaded),
-		Downloaded:    len(result.Downloaded),
-		DeletedLocal:  len(result.DeletedLocal),
-		DeletedRemote: len(result.DeletedRemote),
-		Conflicts:     len(result.Conflicts),
-		Errors:        errCount,
-		Message:       strings.Join(errParts, "; "),
-	})
+	skipRunRecord := runErr != nil && len(result.Errors) == 0 && skipRunRecordOnErr != nil && skipRunRecordOnErr(runErr)
+	if !skipRunRecord {
+		_ = e.State.RecordRun(state.SyncRunInfo{
+			StartedAt:     startedAt,
+			FinishedAt:    finishedAt,
+			Status:        status,
+			Uploaded:      len(result.Uploaded),
+			Downloaded:    len(result.Downloaded),
+			DeletedLocal:  len(result.DeletedLocal),
+			DeletedRemote: len(result.DeletedRemote),
+			Conflicts:     len(result.Conflicts),
+			Errors:        errCount,
+			Message:       strings.Join(errParts, "; "),
+		})
+	}
 
 	events := make([]state.SyncEvent, 0,
 		len(result.Uploaded)+len(result.Downloaded)+

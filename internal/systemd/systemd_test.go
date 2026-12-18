@@ -15,10 +15,13 @@ func TestFormatSystemdBinaryAndRenderUnitHardening(t *testing.T) {
 	if strings.Contains(unit, "\nExecStartPost=") {
 		t.Fatalf("newline injection allowed in RenderUnitFile:\n%s", unit)
 	}
-	for _, directive := range []string{"UMask=0077", "NoNewPrivileges=yes", "RestrictSUIDSGID=yes"} {
+	for _, directive := range []string{"After=graphical-session.target", "UMask=0077", "NoNewPrivileges=yes", "RestrictSUIDSGID=yes"} {
 		if !strings.Contains(unit, directive) {
-			t.Errorf("unit missing hardening directive %q:\n%s", directive, unit)
+			t.Errorf("unit missing directive %q:\n%s", directive, unit)
 		}
+	}
+	if strings.Contains(unit, "network-online.target") {
+		t.Errorf("user unit should not reference system-only network-online.target:\n%s", unit)
 	}
 }
 

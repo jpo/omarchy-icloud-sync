@@ -205,6 +205,19 @@ func NewSession(appleID, sessionDir, homeURL string) (*Session, error) {
 	return s, nil
 }
 
+// CloseIdleConnections releases any idle pooled HTTP connections held by this session.
+func (s *Session) CloseIdleConnections() {
+	if s == nil {
+		return
+	}
+	if s.httpClient != nil {
+		s.httpClient.CloseIdleConnections()
+	}
+	if s.noRedirHTTP != nil {
+		s.noRedirHTTP.CloseIdleConnections()
+	}
+}
+
 func (s *Session) load() {
 	raw, err := os.ReadFile(s.sessionPath)
 	if err != nil {

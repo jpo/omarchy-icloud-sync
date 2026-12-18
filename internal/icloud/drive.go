@@ -2151,5 +2151,13 @@ func (a *DriveAdapter) recoverFromTrash(ctx context.Context, nodeID, etag string
 	return nil
 }
 
+// Close releases idle HTTP connections held by the underlying iCloud session.
+func (a *DriveAdapter) Close() error {
+	if a != nil && a.Client != nil && a.Client.Session() != nil {
+		a.Client.Session().CloseIdleConnections()
+	}
+	return nil
+}
+
 // Compile-time check that DriveAdapter satisfies StreamingDriveBackend.
 var _ engine.StreamingDriveBackend = (*DriveAdapter)(nil)

@@ -235,8 +235,7 @@ func RenderUnitFile(execStart string) string {
 	}, strings.TrimSpace(cmd))
 	return fmt.Sprintf(`[Unit]
 Description=iCloud Drive Two-Way Sync Daemon
-After=network-online.target graphical-session.target
-Wants=network-online.target
+After=graphical-session.target
 
 [Service]
 Type=simple

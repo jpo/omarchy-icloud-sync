@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -33,26 +34,39 @@ type RemoteFactory func(ctx context.Context, cfg config.SyncConfig) (engine.Remo
 
 // Options customizes SyncDaemon (primarily for testing).
 type Options struct {
-	StateDBPath   string
-	LockPath      string
-	StatusPath    string
-	RemoteFactory RemoteFactory
-	Notifier      *notify.Notifier
+	StateDBPath        string
+	LockPath           string
+	StatusPath         string
+	RemoteFactory      RemoteFactory
+	Notifier           *notify.Notifier
+	NetworkCheck       func(context.Context) bool
+	NetworkWaitTimeout time.Duration
+	NetworkWaitPoll    time.Duration
+	Now                func() time.Time
 }
 
 const (
 	transientNetworkNotifyThreshold = 3
 	transientNetworkBaseRetry       = 10 * time.Second
+	transientNetworkResetMinWindow  = 30 * time.Minute
+	networkReadyWaitTimeout         = 30 * time.Second
+	networkReadyPollInterval        = 2 * time.Second
+	wakeSuspendThreshold            = 30 * time.Second
 )
 
 // SyncDaemon combines recursive inotify watching with periodic remote polling.
 type SyncDaemon struct {
-	Config        config.SyncConfig
-	StateDBPath   string
-	LockPath      string
-	StatusPath    string
-	RemoteFactory RemoteFactory
-	Notifier      *notify.Notifier
+	Config             config.SyncConfig
+	StateDBPath        string
+	LockPath           string
+	StatusPath         string
+	RemoteFactory      RemoteFactory
+	Notifier           *notify.Notifier
+	NetworkCheck       func(context.Context) bool
+	NetworkWaitTimeout time.Duration
+	NetworkWaitPoll    time.Duration
+
+	nowFn func() time.Time
 
 	mu                       sync.Mutex
 	dirty                    bool
@@ -60,10 +74,34 @@ type SyncDaemon struct {
 	forceSync                bool
 	cancelActive             context.CancelFunc
 	consecutiveNetworkErrors int
+	lastNetworkErrorAt       time.Time
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	wakeCh   chan struct{}
+}
+
+func defaultNetworkCheck(chinaMainland bool) func(context.Context) bool {
+	host := "setup.icloud.com"
+	if chinaMainland {
+		host = "setup.icloud.com.cn"
+	}
+	probeURL := &url.URL{Scheme: "https", Host: host}
+	return func(ctx context.Context) bool {
+		targetHost := host
+		if proxyURL, err := http.ProxyFromEnvironment(&http.Request{URL: probeURL}); err == nil && proxyURL != nil {
+			if ph := proxyURL.Hostname(); ph != "" {
+				targetHost = ph
+			}
+		}
+		if net.ParseIP(targetHost) != nil {
+			return true
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupHost(lookupCtx, targetHost)
+		return err == nil && len(addrs) > 0
+	}
 }
 
 // New creates a SyncDaemon for cfg.
@@ -85,25 +123,52 @@ func New(cfg config.SyncConfig, opts Options) *SyncDaemon {
 		}
 	}
 	rf := opts.RemoteFactory
+	netCheck := opts.NetworkCheck
 	if rf == nil {
 		rf = func(ctx context.Context, c config.SyncConfig) (engine.RemoteDriveBackend, error) {
 			return icloud.Connect(ctx, c, "")
 		}
+		if netCheck == nil {
+			netCheck = defaultNetworkCheck(cfg.ChinaMainland)
+		}
+	}
+	waitTimeout := opts.NetworkWaitTimeout
+	if waitTimeout == 0 && netCheck != nil {
+		waitTimeout = networkReadyWaitTimeout
+	}
+	waitPoll := opts.NetworkWaitPoll
+	if waitPoll == 0 {
+		waitPoll = networkReadyPollInterval
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
 	}
 	n := opts.Notifier
 	if n == nil {
 		n = notify.New("icloud-sync", time.Hour)
 	}
 	return &SyncDaemon{
-		Config:        cfg,
-		StateDBPath:   stateDB,
-		LockPath:      lockPath,
-		StatusPath:    statusPath,
-		RemoteFactory: rf,
-		Notifier:      n,
-		stopCh:        make(chan struct{}),
-		wakeCh:        make(chan struct{}, 1),
+		Config:             cfg,
+		StateDBPath:        stateDB,
+		LockPath:           lockPath,
+		StatusPath:         statusPath,
+		RemoteFactory:      rf,
+		Notifier:           n,
+		NetworkCheck:       netCheck,
+		NetworkWaitTimeout: waitTimeout,
+		NetworkWaitPoll:    waitPoll,
+		nowFn:              nowFn,
+		stopCh:             make(chan struct{}),
+		wakeCh:             make(chan struct{}, 1),
 	}
+}
+
+func (d *SyncDaemon) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
 }
 
 func (d *SyncDaemon) wake() {
@@ -136,13 +201,13 @@ func (d *SyncDaemon) RequestImmediateSync() {
 func (d *SyncDaemon) markDirty() {
 	d.mu.Lock()
 	d.dirty = true
-	d.lastFSEvent = time.Now()
+	d.lastFSEvent = d.now()
 	d.mu.Unlock()
 	d.wake()
 }
 
-func nowFloat() float64 {
-	return float64(time.Now().UnixNano()) / 1e9
+func (d *SyncDaemon) nowFloat() float64 {
+	return float64(d.now().UnixNano()) / 1e9
 }
 
 func isTransientNetworkError(err error) bool {
@@ -189,18 +254,94 @@ func isTransientNetworkError(err error) bool {
 	return false
 }
 
+func networkErrorResetWindow(pollInterval time.Duration) time.Duration {
+	w := pollInterval * 3
+	if w < transientNetworkResetMinWindow {
+		w = transientNetworkResetMinWindow
+	}
+	return w
+}
+
+func (d *SyncDaemon) nextNetworkErrorAttemptLocked(now time.Time, pollInterval time.Duration) int {
+	if !d.lastNetworkErrorAt.IsZero() && now.Round(0).Sub(d.lastNetworkErrorAt.Round(0)) >= networkErrorResetWindow(pollInterval) {
+		return 1
+	}
+	return d.consecutiveNetworkErrors + 1
+}
+
 func (d *SyncDaemon) resetNetworkErrors() {
 	d.mu.Lock()
 	d.consecutiveNetworkErrors = 0
+	d.lastNetworkErrorAt = time.Time{}
 	d.mu.Unlock()
 }
 
-func (d *SyncDaemon) incNetworkErrors() int {
+func (d *SyncDaemon) incNetworkErrors(pollInterval time.Duration) int {
+	now := d.now()
 	d.mu.Lock()
-	d.consecutiveNetworkErrors++
-	n := d.consecutiveNetworkErrors
+	n := d.nextNetworkErrorAttemptLocked(now, pollInterval)
+	d.consecutiveNetworkErrors = n
+	d.lastNetworkErrorAt = now
 	d.mu.Unlock()
 	return n
+}
+
+// waitForNetworkReady waits briefly for DNS/network reachability on daemon startup
+// or after system resume so transient boot/wake races do not spam errors.
+// Returns false only when the daemon has been asked to stop.
+func (d *SyncDaemon) waitForNetworkReady(ctx context.Context, reason string) bool {
+	if d.NetworkCheck == nil || d.NetworkWaitTimeout <= 0 {
+		return true
+	}
+	if d.NetworkCheck(ctx) {
+		return true
+	}
+	select {
+	case <-d.stopCh:
+		return false
+	case <-ctx.Done():
+		return false
+	default:
+	}
+
+	poll := d.NetworkWaitPoll
+	if poll <= 0 {
+		poll = networkReadyPollInterval
+	}
+	slog.Info("waiting for network before sync", "reason", reason, "max_wait", d.NetworkWaitTimeout)
+	deadline := d.now().Add(d.NetworkWaitTimeout)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-d.stopCh:
+			return false
+		case <-ctx.Done():
+			return false
+		case <-d.wakeCh:
+			d.mu.Lock()
+			forced := d.forceSync
+			d.mu.Unlock()
+			if forced {
+				return true
+			}
+		case <-ticker.C:
+			if d.NetworkCheck(ctx) {
+				return true
+			}
+			select {
+			case <-d.stopCh:
+				return false
+			case <-ctx.Done():
+				return false
+			default:
+			}
+			if !d.now().Before(deadline) {
+				return true
+			}
+		}
+	}
 }
 
 func transientNetworkBackoff(attempt int, pollInterval time.Duration) time.Duration {
@@ -226,7 +367,7 @@ func (d *SyncDaemon) writeStatus(store *state.Store, st, phase, progress, lastEr
 		return
 	}
 	ls := statusfile.LiveStatus{
-		UpdatedAt: nowFloat(),
+		UpdatedAt: d.nowFloat(),
 		State:     st,
 		Phase:     phase,
 		Progress:  progress,
@@ -264,7 +405,7 @@ func (d *SyncDaemon) writeStoppedStatus() {
 
 // RunOnce executes a single sync cycle and returns (succeeded, recommendedBackoff).
 func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
-	startedAt := nowFloat()
+	startedAt := d.nowFloat()
 	pollInterval := time.Duration(d.Config.PollIntervalSeconds) * time.Second
 
 	lock, err := engine.AcquireSyncLock(d.LockPath, false)
@@ -336,17 +477,34 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 
 	engineRan := false
+	engineSkippedRunRecord := false
 	remote, err := d.RemoteFactory(ctx, d.Config)
 	if err == nil {
+		if closer, ok := remote.(io.Closer); ok {
+			defer closer.Close()
+		}
 		eng := engine.New(d.Config, store, remote)
 		lastFull, _ := store.GetLastFullScanTime()
-		needFull := lastFull == nil || (nowFloat()-*lastFull) >= 86400.0
+		needFull := lastFull == nil || (d.nowFloat()-*lastFull) >= 86400.0
 		engineRan = true
 		var result *models.SyncResult
 		result, err = eng.RunSync(ctx, engine.SyncOptions{
 			DryRun:   false,
 			FullScan: needFull,
 			Progress: prog,
+			SkipRunRecordOnErr: func(runErr error) bool {
+				if !isTransientNetworkError(runErr) {
+					return false
+				}
+				d.mu.Lock()
+				next := d.nextNetworkErrorAttemptLocked(d.now(), pollInterval)
+				d.mu.Unlock()
+				if next < transientNetworkNotifyThreshold {
+					engineSkippedRunRecord = true
+					return true
+				}
+				return false
+			},
 		})
 		if err == nil {
 			d.resetNetworkErrors()
@@ -398,7 +556,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 		if !engineRan {
 			_ = store.RecordRun(state.SyncRunInfo{
 				StartedAt:  startedAt,
-				FinishedAt: nowFloat(),
+				FinishedAt: d.nowFloat(),
 				Status:     "auth_required",
 				Errors:     1,
 				Message:    err.Error(),
@@ -426,7 +584,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 		if !engineRan {
 			_ = store.RecordRun(state.SyncRunInfo{
 				StartedAt:  startedAt,
-				FinishedAt: nowFloat(),
+				FinishedAt: d.nowFloat(),
 				Status:     "error",
 				Errors:     1,
 				Message:    err.Error(),
@@ -447,25 +605,26 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	}
 
 	if isTransientNetworkError(err) {
-		attempts := d.incNetworkErrors()
+		attempts := d.incNetworkErrors(pollInterval)
 		backoff := transientNetworkBackoff(attempts, pollInterval)
-		if !engineRan {
-			_ = store.RecordRun(state.SyncRunInfo{
-				StartedAt:  startedAt,
-				FinishedAt: nowFloat(),
-				Status:     "error",
-				Errors:     1,
-				Message:    err.Error(),
-			})
-		}
-		d.writeStatus(store, "error", "", "", err.Error())
 		if attempts < transientNetworkNotifyThreshold {
 			slog.Warn("transient network error during sync; will retry",
 				"attempt", attempts,
 				"retry_in", backoff,
 				"err", err,
 			)
+			d.writeStatus(store, "idle", "retrying", fmt.Sprintf("Network unavailable; retrying in %s…", backoff), "")
 		} else {
+			if !engineRan || engineSkippedRunRecord {
+				_ = store.RecordRun(state.SyncRunInfo{
+					StartedAt:  startedAt,
+					FinishedAt: d.nowFloat(),
+					Status:     "error",
+					Errors:     1,
+					Message:    err.Error(),
+				})
+			}
+			d.writeStatus(store, "error", "", "", err.Error())
 			slog.Error("sync cycle failed", "consecutive_network_errors", attempts, "err", err)
 			if d.Config.NotifyOnError {
 				d.Notifier.Send(
@@ -484,7 +643,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	if !engineRan {
 		_ = store.RecordRun(state.SyncRunInfo{
 			StartedAt:  startedAt,
-			FinishedAt: nowFloat(),
+			FinishedAt: d.nowFloat(),
 			Status:     "error",
 			Errors:     1,
 			Message:    err.Error(),
@@ -703,8 +862,15 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		"debounce_seconds", d.Config.DebounceSeconds,
 	)
 
+	if !d.waitForNetworkReady(runCtx, "startup") {
+		slog.Info("stopped icloud-sync daemon")
+		return nil
+	}
+
 	ok, nextInterval := d.RunOnce(runCtx)
-	lastSync := time.Now()
+	lastSync := d.now()
+	lastTick := lastSync
+	pollInterval := time.Duration(d.Config.PollIntervalSeconds) * time.Second
 	var backoffUntil time.Time
 	if !ok {
 		backoffUntil = lastSync.Add(nextInterval)
@@ -725,7 +891,31 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 		case <-ticker.C:
 		}
 
-		now := time.Now()
+		now := d.now()
+		// Detect system suspend/resume by comparing wall-clock jump against monotonic elapsed time.
+		wallDelta := now.Round(0).Sub(lastTick.Round(0))
+		monoDelta := now.Sub(lastTick)
+		lastTick = now
+		if wallDelta-monoDelta >= wakeSuspendThreshold {
+			slog.Info("detected system resume; resetting transient network error state",
+				"sleep_duration", (wallDelta - monoDelta).Round(time.Second),
+			)
+			d.resetNetworkErrors()
+			backoffUntil = time.Time{}
+			if !d.waitForNetworkReady(runCtx, "resume") {
+				slog.Info("stopped icloud-sync daemon")
+				return nil
+			}
+			now = d.now()
+			lastTick = now
+			if pollInterval > 0 {
+				nextInterval = pollInterval
+			}
+			if now.Round(0).Sub(lastSync.Round(0)) >= nextInterval {
+				lastSync = now.Add(-nextInterval)
+			}
+		}
+
 		shouldRun := false
 		d.mu.Lock()
 		if d.forceSync {
@@ -745,7 +935,8 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 
 		if shouldRun {
 			ok, nextInterval = d.RunOnce(runCtx)
-			lastSync = time.Now()
+			lastSync = d.now()
+			lastTick = lastSync
 			if !ok {
 				backoffUntil = lastSync.Add(nextInterval)
 			} else {

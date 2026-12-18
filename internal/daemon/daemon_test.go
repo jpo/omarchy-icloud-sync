@@ -23,6 +23,7 @@ import (
 	"github.com/jpo/omarchy-icloud-sync/internal/models"
 	"github.com/jpo/omarchy-icloud-sync/internal/notify"
 	"github.com/jpo/omarchy-icloud-sync/internal/state"
+	"github.com/jpo/omarchy-icloud-sync/internal/statusfile"
 )
 
 func TestDaemonRunOnceRecordsAuthRequired(t *testing.T) {
@@ -618,5 +619,275 @@ func TestDaemonNonTransientErrorNotifiesImmediately(t *testing.T) {
 	}
 	if got := countNotificationLines(t, notifyLog); got != 1 {
 		t.Fatalf("expected immediate notification for non-transient error, got %d", got)
+	}
+}
+
+type daemonErrRemote struct {
+	daemonEmptyRemote
+	listErr error
+	closed  *atomic.Int32
+}
+
+func (r daemonErrRemote) ListTree(context.Context, *ignore.PathFilter, engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
+	return map[string]models.RemoteItem{}, nil
+}
+
+func (r daemonErrRemote) Close() error {
+	if r.closed != nil {
+		r.closed.Add(1)
+	}
+	return nil
+}
+
+func TestDaemonTransientNetworkErrorsSuppressStatusAndDBUntilThreshold(t *testing.T) {
+	notifyLog := installFakeNotifySend(t)
+
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	if err := os.MkdirAll(cfg.LocalDir, 0o755); err != nil {
+		t.Fatalf("mkdir local_dir: %v", err)
+	}
+	cfg.PollIntervalSeconds = 300
+	cfg.NotifyOnError = true
+
+	dbPath := filepath.Join(tmp, "state.db")
+	statusPath := filepath.Join(tmp, "status.json")
+
+	dnsErr := &url.Error{
+		Op:  "Post",
+		URL: "setup.icloud.com",
+		Err: &net.DNSError{Err: "server misbehaving", Name: "setup.icloud.com", IsTemporary: true},
+	}
+	http2Err := &url.Error{
+		Op:  "Post",
+		URL: "p102-drivews.icloud.com",
+		Err: errors.New("http2: timeout awaiting response headers"),
+	}
+
+	var mode string
+	var closedCount atomic.Int32
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: dbPath,
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		StatusPath:  statusPath,
+		Notifier:    notify.New("icloud-sync", 0),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			switch mode {
+			case "dns":
+				return nil, dnsErr
+			case "mid_sync":
+				return daemonErrRemote{listErr: http2Err, closed: &closedCount}, nil
+			default:
+				return daemonErrRemote{closed: &closedCount}, nil
+			}
+		},
+	})
+
+	// Seed a clean "ok" run first so we can verify transient retries do not overwrite lastRun with "error".
+	mode = "ok"
+	if ok, _ := d.RunOnce(context.Background()); !ok {
+		t.Fatal("initial sync should succeed")
+	}
+	if closedCount.Load() != 1 {
+		t.Fatalf("expected remote Close() to be called after RunOnce, got %d", closedCount.Load())
+	}
+
+	assertIdleAndLastRunOK := func(label string) {
+		t.Helper()
+		live, err := statusfile.Read(statusPath)
+		if err != nil || live == nil {
+			t.Fatalf("%s: read status.json: %v", label, err)
+		}
+		if live.State != "idle" || live.LastError != "" || live.Phase != "retrying" {
+			t.Fatalf("%s: expected idle/retrying with empty last_error, got state=%q phase=%q last_error=%q", label, live.State, live.Phase, live.LastError)
+		}
+		st, err := state.Open(dbPath)
+		if err != nil {
+			t.Fatalf("%s: open db: %v", label, err)
+		}
+		defer st.Close()
+		lastRun, err := st.GetLastRun()
+		if err != nil || lastRun == nil {
+			t.Fatalf("%s: GetLastRun: %v", label, err)
+		}
+		if lastRun.Status != "ok" {
+			t.Fatalf("%s: expected last run status to remain ok during transient retry, got %q (%s)", label, lastRun.Status, lastRun.Message)
+		}
+	}
+
+	// Attempt 1 (pre-engine DNS failure): no error status, no DB error run, no notification.
+	mode = "dns"
+	if ok, backoff := d.RunOnce(context.Background()); ok || backoff != 10*time.Second {
+		t.Fatalf("attempt 1: ok=%v backoff=%v, want false / 10s", ok, backoff)
+	}
+	assertIdleAndLastRunOK("attempt 1 (dns)")
+
+	// Attempt 2 (mid-engine http2 timeout): still suppressed in status.json and DB, remote still closed.
+	mode = "mid_sync"
+	if ok, backoff := d.RunOnce(context.Background()); ok || backoff != 20*time.Second {
+		t.Fatalf("attempt 2: ok=%v backoff=%v, want false / 20s", ok, backoff)
+	}
+	assertIdleAndLastRunOK("attempt 2 (mid_sync)")
+	if closedCount.Load() != 2 {
+		t.Fatalf("expected remote Close() after mid-sync error, got %d", closedCount.Load())
+	}
+	if got := countNotificationLines(t, notifyLog); got != 0 {
+		t.Fatalf("expected 0 notifications before threshold, got %d", got)
+	}
+
+	// Attempt 3: reaches threshold -> writes error status, records error run, notifies.
+	if ok, backoff := d.RunOnce(context.Background()); ok || backoff != 40*time.Second {
+		t.Fatalf("attempt 3: ok=%v backoff=%v, want false / 40s", ok, backoff)
+	}
+	live, err := statusfile.Read(statusPath)
+	if err != nil || live == nil {
+		t.Fatalf("attempt 3: read status.json: %v", err)
+	}
+	if live.State != "error" || live.LastError == "" {
+		t.Fatalf("attempt 3: expected error state with last_error, got state=%q last_error=%q", live.State, live.LastError)
+	}
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatalf("attempt 3: open db: %v", err)
+	}
+	lastRun, err := st.GetLastRun()
+	_ = st.Close()
+	if err != nil || lastRun == nil || lastRun.Status != "error" {
+		t.Fatalf("attempt 3: expected error lastRun in db, got %+v (err=%v)", lastRun, err)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 1 {
+		t.Fatalf("attempt 3: expected 1 notification, got %d", got)
+	}
+}
+
+func TestDaemonTransientNetworkErrorsResetAfterWallClockGap(t *testing.T) {
+	notifyLog := installFakeNotifySend(t)
+
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	cfg.PollIntervalSeconds = 300
+	cfg.NotifyOnError = true
+
+	curTime := time.Date(2026, 12, 17, 18, 0, 0, 0, time.UTC)
+	dnsErr := &url.Error{
+		Op:  "Post",
+		URL: "setup.icloud.com",
+		Err: &net.DNSError{Err: "server misbehaving", Name: "setup.icloud.com", IsTemporary: true},
+	}
+
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: filepath.Join(tmp, "state.db"),
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", 0),
+		Now:         func() time.Time { return curTime },
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			return nil, dnsErr
+		},
+	})
+
+	// Attempts 1 and 2 happen close together.
+	if _, backoff := d.RunOnce(context.Background()); backoff != 10*time.Second {
+		t.Fatalf("attempt 1 backoff = %v, want 10s", backoff)
+	}
+	curTime = curTime.Add(10 * time.Second)
+	if _, backoff := d.RunOnce(context.Background()); backoff != 20*time.Second {
+		t.Fatalf("attempt 2 backoff = %v, want 20s", backoff)
+	}
+
+	// Simulate laptop sleeping for 2 hours: stale consecutive error count should reset to attempt 1.
+	curTime = curTime.Add(2 * time.Hour)
+	if _, backoff := d.RunOnce(context.Background()); backoff != 10*time.Second {
+		t.Fatalf("post-sleep backoff = %v, want 10s (reset to attempt 1)", backoff)
+	}
+	if got := countNotificationLines(t, notifyLog); got != 0 {
+		t.Fatalf("expected 0 notifications after stale error reset, got %d", got)
+	}
+}
+
+func TestDaemonStartupWaitsForNetworkReady(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	if err := os.MkdirAll(cfg.LocalDir, 0o755); err != nil {
+		t.Fatalf("mkdir local_dir: %v", err)
+	}
+	cfg.PollIntervalSeconds = 300
+	cfg.DebounceSeconds = 1
+
+	var checks atomic.Int32
+	var syncCalls atomic.Int32
+	var d *daemon.SyncDaemon
+	d = daemon.New(cfg, daemon.Options{
+		StateDBPath:        filepath.Join(tmp, "state.db"),
+		LockPath:           filepath.Join(tmp, "sync.lock"),
+		Notifier:           notify.New("icloud-sync", time.Hour),
+		NetworkWaitTimeout: 2 * time.Second,
+		NetworkWaitPoll:    15 * time.Millisecond,
+		NetworkCheck: func(context.Context) bool {
+			return checks.Add(1) >= 3
+		},
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			syncCalls.Add(1)
+			d.RequestStop()
+			return daemonEmptyRemote{}, nil
+		},
+	})
+
+	if err := d.RunForever(context.Background(), false); err != nil {
+		t.Fatalf("RunForever returned error: %v", err)
+	}
+	if checks.Load() < 3 {
+		t.Fatalf("expected startup wait to poll NetworkCheck at least 3 times, got %d", checks.Load())
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("expected 1 sync call once network came up, got %d", syncCalls.Load())
+	}
+}
+
+func TestDaemonStartupWaitStopsImmediatelyOnRequestStop(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = filepath.Join(tmp, "iCloud")
+	if err := os.MkdirAll(cfg.LocalDir, 0o755); err != nil {
+		t.Fatalf("mkdir local_dir: %v", err)
+	}
+
+	var syncCalls atomic.Int32
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath:        filepath.Join(tmp, "state.db"),
+		LockPath:           filepath.Join(tmp, "sync.lock"),
+		Notifier:           notify.New("icloud-sync", time.Hour),
+		NetworkWaitTimeout: 30 * time.Second,
+		NetworkWaitPoll:    20 * time.Millisecond,
+		NetworkCheck:       func(context.Context) bool { return false },
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			syncCalls.Add(1)
+			return daemonEmptyRemote{}, nil
+		},
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- d.RunForever(context.Background(), false)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	d.RequestStop()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunForever returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("daemon did not exit promptly during startup network wait")
+	}
+	if syncCalls.Load() != 0 {
+		t.Fatalf("expected 0 sync calls when stopped during startup wait, got %d", syncCalls.Load())
 	}
 }
