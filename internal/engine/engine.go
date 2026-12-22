@@ -646,6 +646,7 @@ func (l *SyncLock) Release() {
 type SyncOptions struct {
 	DryRun             bool
 	FullScan           bool
+	RefreshFolderCache bool
 	RebindRoot         bool
 	Progress           *SyncProgress
 	SkipRunRecordOnErr func(error) bool
@@ -1099,7 +1100,7 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 		return nil, err
 	}
 	filterChanged := !hasFilterSig || prevFilterSig != filterSig
-	effectiveFullScan := opts.FullScan || filterChanged
+	effectiveFullScan := opts.FullScan || opts.RefreshFolderCache || filterChanged
 
 	// If filter rules changed, wipe any existing folder_cache immediately so a partially failed
 	// run under temporary filter rules can never leave cached fingerprints that omit cloud files
@@ -1515,6 +1516,55 @@ func (e *Engine) runStreamingSync(
 		return strings.ToLower(units[i].relPath) < strings.ToLower(units[j].relPath)
 	})
 
+	// Pre-bucket baseline and localItems by unit path in O(N) instead of rescanning full maps per unit.
+	unitSet := make(map[string]struct{}, len(units))
+	for _, u := range units {
+		unitSet[u.relPath] = struct{}{}
+	}
+	matchUnit := func(rel string) (string, bool) {
+		if _, ok := unitSet[rel]; ok {
+			return rel, true
+		}
+		firstSlash := strings.IndexByte(rel, '/')
+		if firstSlash < 0 {
+			return "", false
+		}
+		top := rel[:firstSlash]
+		if _, ok := unitSet[top]; ok {
+			return top, true
+		}
+		rest := rel[firstSlash+1:]
+		if secondSlash := strings.IndexByte(rest, '/'); secondSlash >= 0 {
+			top2 := rel[:firstSlash+1+secondSlash]
+			if _, ok := unitSet[top2]; ok {
+				return top2, true
+			}
+		}
+		return "", false
+	}
+	baseByUnit := make(map[string]map[string]state.SyncRecord, len(units))
+	for k, v := range baseline {
+		if uKey, ok := matchUnit(k); ok {
+			m := baseByUnit[uKey]
+			if m == nil {
+				m = make(map[string]state.SyncRecord)
+				baseByUnit[uKey] = m
+			}
+			m[k] = v
+		}
+	}
+	localByUnit := make(map[string]map[string]models.LocalItem, len(units))
+	for k, v := range localItems {
+		if uKey, ok := matchUnit(k); ok {
+			m := localByUnit[uKey]
+			if m == nil {
+				m = make(map[string]models.LocalItem)
+				localByUnit[uKey] = m
+			}
+			m[k] = v
+		}
+	}
+
 	totalUnits := len(units)
 	for i, unit := range units {
 		unitIdx := i + 1
@@ -1527,18 +1577,13 @@ func (e *Engine) runStreamingSync(
 			opts.Progress.OnSubtreeStart(unitIdx, totalUnits, unit.relPath, estPtr)
 		}
 
-		prefix := unit.relPath + "/"
-		subBase := make(map[string]state.SyncRecord)
-		for k, v := range baseline {
-			if k == unit.relPath || strings.HasPrefix(k, prefix) {
-				subBase[k] = v
-			}
+		subBase := baseByUnit[unit.relPath]
+		if subBase == nil {
+			subBase = map[string]state.SyncRecord{}
 		}
-		subLocal := make(map[string]models.LocalItem)
-		for k, v := range localItems {
-			if k == unit.relPath || strings.HasPrefix(k, prefix) {
-				subLocal[k] = v
-			}
+		subLocal := localByUnit[unit.relPath]
+		if subLocal == nil {
+			subLocal = map[string]models.LocalItem{}
 		}
 
 		var subRemote map[string]models.RemoteItem
@@ -1596,7 +1641,7 @@ func (e *Engine) runStreamingSync(
 					deferredCacheRemotes = append(deferredCacheRemotes, subRemote)
 				}
 			} else {
-				if err := e.checkpointSubtreeCache(subRemote, unitResult, skippedSymlinks, shadowedBaselinePaths); err != nil {
+				if err := e.checkpointSubtreeCache(subRemote, unitResult, skippedSymlinks, shadowedBaselinePaths, folderCache); err != nil {
 					return result, err
 				}
 			}
@@ -1667,6 +1712,81 @@ func isFatalActionError(ctx context.Context, err error) bool {
 	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
+const (
+	stateBatchFlushCount    = 64
+	stateBatchFlushInterval = time.Second
+)
+
+type pendingBatchItem struct {
+	relPath string
+	apply   func(result *models.SyncResult)
+}
+
+type stateBatcher struct {
+	store     *state.Store
+	result    *models.SyncResult
+	pending   state.SyncBatch
+	items     []pendingBatchItem
+	count     int
+	lastFlush time.Time
+}
+
+func newStateBatcher(store *state.Store, result *models.SyncResult) *stateBatcher {
+	return &stateBatcher{
+		store:     store,
+		result:    result,
+		lastFlush: time.Now(),
+	}
+}
+
+func (b *stateBatcher) addUpsert(rec state.SyncRecord, apply func(*models.SyncResult)) error {
+	b.pending.Upserts = append(b.pending.Upserts, rec)
+	b.items = append(b.items, pendingBatchItem{relPath: rec.RelPath, apply: apply})
+	b.count++
+	if b.count >= stateBatchFlushCount || time.Since(b.lastFlush) >= stateBatchFlushInterval {
+		return b.flush()
+	}
+	return nil
+}
+
+func (b *stateBatcher) addDelete(relPath string, apply func(*models.SyncResult)) error {
+	b.pending.DeletePaths = append(b.pending.DeletePaths, relPath)
+	b.items = append(b.items, pendingBatchItem{relPath: relPath, apply: apply})
+	b.count++
+	if b.count >= stateBatchFlushCount || time.Since(b.lastFlush) >= stateBatchFlushInterval {
+		return b.flush()
+	}
+	return nil
+}
+
+func (b *stateBatcher) flush() error {
+	if b.pending.IsEmpty() {
+		return nil
+	}
+	batch := b.pending
+	items := b.items
+	b.pending = state.SyncBatch{}
+	b.items = nil
+	b.count = 0
+	b.lastFlush = time.Now()
+	if err := b.store.CommitSyncBatch(batch); err != nil {
+		for _, item := range items {
+			slog.Error("failed to persist baseline record", "path", item.relPath, "err", err)
+			b.result.Errors = append(b.result.Errors, models.ItemNote{
+				RelPath: item.relPath,
+				Message: fmt.Sprintf("failed to persist baseline record: %v", err),
+			})
+		}
+		return err
+	}
+	for _, item := range items {
+		if item.apply != nil {
+			item.apply(b.result)
+		}
+	}
+	return nil
+}
+
 func (e *Engine) executePlan(
 	ctx context.Context,
 	actions []models.SyncAction,
@@ -1679,6 +1799,11 @@ func (e *Engine) executePlan(
 	maxBytes := e.Config.MaxFileSizeBytes()
 	total := len(actions)
 	completed := 0
+	batcher := newStateBatcher(e.State, result)
+	flushBatch := func() {
+		_ = batcher.flush()
+	}
+	defer flushBatch()
 
 	var phaseMkdirs, phaseTransfers, phaseDeletes []models.SyncAction
 	for _, a := range actions {
@@ -1705,7 +1830,7 @@ func (e *Engine) executePlan(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, result)
+		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, batcher, result)
 		if err != nil {
 			if isFatalActionError(ctx, err) {
 				return err
@@ -1717,6 +1842,7 @@ func (e *Engine) executePlan(
 			progress.OnActionDone(completed, total, action, err)
 		}
 	}
+	flushBatch()
 
 	// Phase 2: Run file transfers in parallel (SQLite commits stay on caller goroutine).
 	workers := e.Config.TransferWorkers
@@ -1746,7 +1872,7 @@ func (e *Engine) executePlan(
 				if vErr := verifyRootIdentity(localDir, expectedDirID); vErr != nil {
 					return vErr
 				}
-				err = e.commitTransferOutcome(outcome, result)
+				err = e.commitTransferOutcome(outcome, batcher, result)
 			}
 			if progress != nil && progress.OnActionDone != nil {
 				progress.OnActionDone(completed, total, action, err)
@@ -1830,7 +1956,7 @@ func (e *Engine) executePlan(
 					cancelPool()
 					continue
 				}
-				doneErr = e.commitTransferOutcome(jr.outcome, result)
+				doneErr = e.commitTransferOutcome(jr.outcome, batcher, result)
 			}
 			if progress != nil && progress.OnActionDone != nil {
 				progress.OnActionDone(completed, total, jr.action, doneErr)
@@ -1843,6 +1969,7 @@ func (e *Engine) executePlan(
 			return err
 		}
 	}
+	flushBatch()
 
 	// Phase 3: Execute deletions sequentially deepest-first.
 	// Build a runtime set of ancestor folders whose descendants were skipped, errored, or preserved
@@ -1902,7 +2029,7 @@ func (e *Engine) executePlan(
 			}
 		}
 		skippedBefore := len(result.Skipped)
-		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, result)
+		err := e.executeAction(ctx, action, baseline, localDir, expectedDirID, maxBytes, batcher, result)
 		if err != nil {
 			if isFatalActionError(ctx, err) {
 				return err
@@ -2363,29 +2490,25 @@ func (e *Engine) runTransferIO(
 	}
 }
 
-func (e *Engine) commitTransferOutcome(outcome transferOutcome, result *models.SyncResult) error {
-	if outcome.record != nil {
-		if err := e.State.Upsert(*outcome.record); err != nil {
-			slog.Error("failed to persist baseline record", "path", outcome.record.RelPath, "err", err)
-			result.Errors = append(result.Errors, models.ItemNote{
-				RelPath: outcome.record.RelPath,
-				Message: fmt.Sprintf("failed to persist baseline record: %v", err),
-			})
-			return err
+func (e *Engine) commitTransferOutcome(outcome transferOutcome, batcher *stateBatcher, result *models.SyncResult) error {
+	applyOutcome := func(r *models.SyncResult) {
+		if outcome.uploaded != "" {
+			r.Uploaded = append(r.Uploaded, outcome.uploaded)
+		}
+		if outcome.downloaded != "" {
+			r.Downloaded = append(r.Downloaded, outcome.downloaded)
+		}
+		if outcome.conflict != nil {
+			r.Conflicts = append(r.Conflicts, *outcome.conflict)
+		}
+		if outcome.skipped != nil {
+			r.Skipped = append(r.Skipped, *outcome.skipped)
 		}
 	}
-	if outcome.uploaded != "" {
-		result.Uploaded = append(result.Uploaded, outcome.uploaded)
+	if outcome.record != nil {
+		return batcher.addUpsert(*outcome.record, applyOutcome)
 	}
-	if outcome.downloaded != "" {
-		result.Downloaded = append(result.Downloaded, outcome.downloaded)
-	}
-	if outcome.conflict != nil {
-		result.Conflicts = append(result.Conflicts, *outcome.conflict)
-	}
-	if outcome.skipped != nil {
-		result.Skipped = append(result.Skipped, *outcome.skipped)
-	}
+	applyOutcome(result)
 	return nil
 }
 
@@ -2396,6 +2519,7 @@ func (e *Engine) executeAction(
 	localDir string,
 	expectedDirID string,
 	maxBytes *int64,
+	batcher *stateBatcher,
 	result *models.SyncResult,
 ) error {
 	if err := ctx.Err(); err != nil {
@@ -2403,7 +2527,7 @@ func (e *Engine) executeAction(
 	}
 	relPath := action.RelPath
 	if action.Kind == models.ActionForgetBaseline {
-		return e.State.Delete(relPath)
+		return batcher.addDelete(relPath, nil)
 	}
 	localPath, err := safeResolveLocalPath(localDir, relPath)
 	if err != nil {
@@ -2428,11 +2552,9 @@ func (e *Engine) executeAction(
 		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
 			return err
 		}
-		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil)); err != nil {
-			return err
-		}
-		result.MkdirLocal = append(result.MkdirLocal, relPath)
-		return nil
+		return batcher.addUpsert(buildRecord(relPath, models.ItemTypeFolder, *action.RemoteItem, st, nil), func(r *models.SyncResult) {
+			r.MkdirLocal = append(r.MkdirLocal, relPath)
+		})
 
 	case models.ActionMkdirRemote:
 		rem, err := e.Remote.Mkdir(ctx, relPath)
@@ -2443,11 +2565,9 @@ func (e *Engine) executeAction(
 		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink == 0 {
 			st = fi
 		}
-		if err := e.State.Upsert(buildRecord(relPath, models.ItemTypeFolder, rem, st, nil)); err != nil {
-			return err
-		}
-		result.MkdirRemote = append(result.MkdirRemote, relPath)
-		return nil
+		return batcher.addUpsert(buildRecord(relPath, models.ItemTypeFolder, rem, st, nil), func(r *models.SyncResult) {
+			r.MkdirRemote = append(r.MkdirRemote, relPath)
+		})
 
 	case models.ActionDeleteLocal:
 		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
@@ -2519,11 +2639,9 @@ func (e *Engine) executeAction(
 				}
 			}
 		}
-		if err := e.State.Delete(relPath); err != nil {
-			return err
-		}
-		result.DeletedLocal = append(result.DeletedLocal, relPath)
-		return nil
+		return batcher.addDelete(relPath, func(r *models.SyncResult) {
+			r.DeletedLocal = append(r.DeletedLocal, relPath)
+		})
 
 	case models.ActionDeleteRemote:
 		if action.RemoteItem == nil {
@@ -2554,11 +2672,9 @@ func (e *Engine) executeAction(
 			}
 			return err
 		}
-		if err := e.State.Delete(relPath); err != nil {
-			return err
-		}
-		result.DeletedRemote = append(result.DeletedRemote, relPath)
-		return nil
+		return batcher.addDelete(relPath, func(r *models.SyncResult) {
+			r.DeletedRemote = append(r.DeletedRemote, relPath)
+		})
 
 	default:
 		if action.Kind == models.ActionConflictKeepBoth && action.RemoteItem != nil && action.RemoteItem.ItemType == models.ItemTypeFolder {
@@ -2582,7 +2698,7 @@ func (e *Engine) executeAction(
 		if err := verifyRootIdentity(localDir, expectedDirID); err != nil {
 			return err
 		}
-		return e.commitTransferOutcome(out, result)
+		return e.commitTransferOutcome(out, batcher, result)
 	}
 }
 
@@ -2723,9 +2839,45 @@ func collectCacheUpdates(remoteItems map[string]models.RemoteItem, result *model
 	return fps, dirty
 }
 
-func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult, skippedSymlinks map[string]struct{}, shadowedPaths map[string]struct{}) error {
+func folderFingerprintEqual(a, b state.FolderFingerprint) bool {
+	return a.DrivewsID == b.DrivewsID &&
+		a.ETag != nil && b.ETag != nil && *a.ETag == *b.ETag &&
+		a.DirectChildrenCount != nil && b.DirectChildrenCount != nil && *a.DirectChildrenCount == *b.DirectChildrenCount &&
+		a.FileCount != nil && b.FileCount != nil && *a.FileCount == *b.FileCount &&
+		a.AssetQuota != nil && b.AssetQuota != nil && *a.AssetQuota == *b.AssetQuota
+}
+
+func (e *Engine) checkpointSubtreeCache(remoteItems map[string]models.RemoteItem, result *models.SyncResult, skippedSymlinks map[string]struct{}, shadowedPaths map[string]struct{}, existingCache map[string]state.FolderFingerprint) error {
 	fps, dirty := collectCacheUpdates(remoteItems, result, skippedSymlinks, shadowedPaths)
-	return e.State.UpdateFolderCache(fps, dirty)
+	if len(existingCache) > 0 && len(fps) > 0 {
+		changed := fps[:0]
+		for _, fp := range fps {
+			if prev, ok := existingCache[fp.RelPath]; ok && folderFingerprintEqual(fp, prev) {
+				continue
+			}
+			changed = append(changed, fp)
+		}
+		fps = changed
+	}
+	if len(fps) == 0 && len(dirty) == 0 {
+		return nil
+	}
+	if err := e.State.UpdateFolderCache(fps, dirty); err != nil {
+		return err
+	}
+	if existingCache != nil {
+		for _, fp := range fps {
+			existingCache[fp.RelPath] = fp
+		}
+		for p := range dirty {
+			trimmed := strings.Trim(p, "/")
+			parts := strings.Split(trimmed, "/")
+			for i := 1; i <= len(parts); i++ {
+				delete(existingCache, strings.Join(parts[:i], "/"))
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Engine) recordRunSummary(startedAt float64, result *models.SyncResult, runErr error, skipRunRecordOnErr func(error) bool) {

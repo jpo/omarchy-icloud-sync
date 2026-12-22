@@ -19,6 +19,21 @@ type PathFilter struct {
 	IgnorePatterns   []string
 	IncludeFolders   []string
 	ExcludedPrefixes []string
+
+	compiled       bool
+	matchAll       bool
+	exactSegments  map[string]struct{}
+	prefixSegments []string
+	suffixSegments []string
+	segmentRegexps []*regexp.Regexp
+	pathMatchers   []compiledPathMatcher
+}
+
+type compiledPathMatcher struct {
+	exact     string
+	dirPrefix string
+	re        *regexp.Regexp
+	reChild   *regexp.Regexp
 }
 
 // AddExcludedPrefix adds a literal relative POSIX path prefix (e.g. an app-internal state dir
@@ -52,9 +67,92 @@ func New(ignorePatterns, includeFolders []string) *PathFilter {
 			inc = append(inc, f)
 		}
 	}
-	return &PathFilter{
+	pf := &PathFilter{
 		IgnorePatterns: ig,
 		IncludeFolders: inc,
+	}
+	pf.compile()
+	return pf
+}
+
+func hasGlobMeta(pat string) bool {
+	return strings.ContainsAny(pat, "*?[")
+}
+
+func (f *PathFilter) compileSegmentPattern(pat string) {
+	if pat == "" {
+		return
+	}
+	if pat == "*" {
+		f.matchAll = true
+		return
+	}
+	if !hasGlobMeta(pat) {
+		if f.exactSegments == nil {
+			f.exactSegments = make(map[string]struct{})
+		}
+		f.exactSegments[pat] = struct{}{}
+		return
+	}
+	if strings.Count(pat, "*") == 1 && !strings.ContainsAny(pat, "?[") {
+		if strings.HasPrefix(pat, "*") {
+			f.suffixSegments = append(f.suffixSegments, pat[1:])
+			return
+		}
+		if strings.HasSuffix(pat, "*") {
+			f.prefixSegments = append(f.prefixSegments, pat[:len(pat)-1])
+			return
+		}
+	}
+	f.segmentRegexps = append(f.segmentRegexps, compileFnmatch(pat))
+}
+
+func (f *PathFilter) compile() {
+	f.compiled = true
+	f.matchAll = false
+	f.exactSegments = nil
+	f.prefixSegments = nil
+	f.suffixSegments = nil
+	f.segmentRegexps = nil
+	f.pathMatchers = nil
+
+	for _, pattern := range f.IgnorePatterns {
+		pat := strings.Trim(pattern, "/")
+		if pat == "" {
+			continue
+		}
+		if strings.HasSuffix(pat, "/**") {
+			prefix := pat[:len(pat)-3]
+			if prefix == "" {
+				f.matchAll = true
+				return
+			}
+			if !strings.Contains(prefix, "/") {
+				f.compileSegmentPattern(prefix)
+				continue
+			}
+			if !hasGlobMeta(prefix) {
+				f.pathMatchers = append(f.pathMatchers, compiledPathMatcher{
+					exact:     prefix,
+					dirPrefix: prefix + "/",
+				})
+				continue
+			}
+			f.pathMatchers = append(f.pathMatchers, compiledPathMatcher{
+				re:      compileFnmatch(prefix),
+				reChild: compileFnmatch(prefix + "/*"),
+			})
+			continue
+		}
+		if strings.Contains(pat, "/") {
+			if !hasGlobMeta(pat) {
+				f.pathMatchers = append(f.pathMatchers, compiledPathMatcher{exact: pat})
+			} else {
+				f.pathMatchers = append(f.pathMatchers, compiledPathMatcher{re: compileFnmatch(pat)})
+			}
+			continue
+		}
+		f.compileSegmentPattern(pat)
 	}
 }
 
@@ -105,18 +203,77 @@ func (f *PathFilter) IsIgnored(relPath string) bool {
 		return false
 	}
 	for _, pfx := range f.ExcludedPrefixes {
-		if norm == pfx || strings.HasPrefix(norm, pfx+"/") {
+		if norm == pfx || (len(norm) > len(pfx) && norm[len(pfx)] == '/' && strings.HasPrefix(norm, pfx)) {
 			return true
 		}
 	}
-	parts := strings.Split(norm, "/")
-	for _, part := range parts {
+	if !f.compiled && len(f.IgnorePatterns) > 0 {
+		parts := strings.Split(norm, "/")
+		for _, part := range parts {
+			if strings.HasPrefix(part, ".icloud-sync-tmp-") {
+				return true
+			}
+		}
+		for _, pattern := range f.IgnorePatterns {
+			if matchPattern(norm, parts, pattern) {
+				return true
+			}
+		}
+		return false
+	}
+	if f.matchAll {
+		return true
+	}
+
+	for rem := norm; ; {
+		var part string
+		idx := strings.IndexByte(rem, '/')
+		if idx < 0 {
+			part = rem
+		} else {
+			part = rem[:idx]
+		}
 		if strings.HasPrefix(part, ".icloud-sync-tmp-") {
 			return true
 		}
+		if f.exactSegments != nil {
+			if _, ok := f.exactSegments[part]; ok {
+				return true
+			}
+		}
+		for _, pfx := range f.prefixSegments {
+			if strings.HasPrefix(part, pfx) {
+				return true
+			}
+		}
+		for _, sfx := range f.suffixSegments {
+			if strings.HasSuffix(part, sfx) {
+				return true
+			}
+		}
+		for _, re := range f.segmentRegexps {
+			if re.MatchString(part) {
+				return true
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		rem = rem[idx+1:]
 	}
-	for _, pattern := range f.IgnorePatterns {
-		if matchPattern(norm, parts, pattern) {
+
+	for i := range f.pathMatchers {
+		m := &f.pathMatchers[i]
+		if m.exact != "" && norm == m.exact {
+			return true
+		}
+		if m.dirPrefix != "" && strings.HasPrefix(norm, m.dirPrefix) {
+			return true
+		}
+		if m.re != nil && m.re.MatchString(norm) {
+			return true
+		}
+		if m.reChild != nil && m.reChild.MatchString(norm) {
 			return true
 		}
 	}

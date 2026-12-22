@@ -489,9 +489,10 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 		engineRan = true
 		var result *models.SyncResult
 		result, err = eng.RunSync(ctx, engine.SyncOptions{
-			DryRun:   false,
-			FullScan: needFull,
-			Progress: prog,
+			DryRun:             false,
+			FullScan:           false,
+			RefreshFolderCache: needFull,
+			Progress:           prog,
 			SkipRunRecordOnErr: func(runErr error) bool {
 				if !isTransientNetworkError(runErr) {
 					return false

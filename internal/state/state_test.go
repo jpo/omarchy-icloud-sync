@@ -2,6 +2,7 @@ package state_test
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -250,4 +251,88 @@ func TestEventsRecentRunsAndRecentFiles(t *testing.T) {
 	if len(files) != 2 || files[0].RelPath != "new.txt" || files[1].RelPath != "old.txt" {
 		t.Fatalf("unexpected recent files: %+v", files)
 	}
+}
+
+func TestCommitSyncBatch(t *testing.T) {
+	st, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.AddPendingRestores([]string{"docs/a.txt", "docs/b.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(state.SyncRecord{RelPath: "docs/old.txt", ItemType: models.ItemTypeFile, RemoteID: strPtr("r-old")}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = st.CommitSyncBatch(state.SyncBatch{
+		Upserts: []state.SyncRecord{
+			{RelPath: "docs/a.txt", ItemType: models.ItemTypeFile, RemoteID: strPtr("r-a"), LocalSize: i64Ptr(10)},
+			{RelPath: "docs/b.txt", ItemType: models.ItemTypeFile, RemoteID: strPtr("r-b"), LocalSize: i64Ptr(20)},
+		},
+		DeletePaths: []string{"docs/old.txt"},
+	})
+	if err != nil {
+		t.Fatalf("CommitSyncBatch failed: %v", err)
+	}
+
+	all, err := st.GetAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all["docs/a.txt"].RemoteID == nil || all["docs/b.txt"].RemoteID == nil {
+		t.Fatalf("unexpected items after CommitSyncBatch: %+v", all)
+	}
+	if _, exists := all["docs/old.txt"]; exists {
+		t.Fatal("expected docs/old.txt deleted")
+	}
+	pending, err := st.GetPendingRestores()
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("expected pending_restore cleared, got %+v err=%v", pending, err)
+	}
+}
+
+func BenchmarkUpsertSingleVsBatch(b *testing.B) {
+	const batchN = 100
+	recs := make([]state.SyncRecord, batchN)
+	for i := 0; i < batchN; i++ {
+		id := fmt.Sprintf("id-%d", i)
+		recs[i] = state.SyncRecord{
+			RelPath:  fmt.Sprintf("dir/file-%d.txt", i),
+			ItemType: models.ItemTypeFile,
+			RemoteID: &id,
+		}
+	}
+
+	b.Run("PerFileTransactions", func(b *testing.B) {
+		st, err := state.Open(filepath.Join(b.TempDir(), "single.db"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer st.Close()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for j := 0; j < batchN; j++ {
+				if err := st.Upsert(recs[j]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+
+	b.Run("CommitSyncBatch", func(b *testing.B) {
+		st, err := state.Open(filepath.Join(b.TempDir(), "batch.db"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer st.Close()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := st.CommitSyncBatch(state.SyncBatch{Upserts: recs}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

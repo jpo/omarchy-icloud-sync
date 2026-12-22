@@ -301,6 +301,129 @@ func (s *Store) Delete(relPath string) error {
 	return tx.Commit()
 }
 
+// SyncBatch groups baseline item upserts and deletes into one atomic SQLite transaction.
+type SyncBatch struct {
+	Upserts     []SyncRecord
+	DeletePaths []string
+}
+
+// IsEmpty reports whether the batch contains no mutations.
+func (b SyncBatch) IsEmpty() bool {
+	return len(b.Upserts) == 0 && len(b.DeletePaths) == 0
+}
+
+// CommitSyncBatch atomically persists a batch of baseline upserts and deletes
+// (clearing matching pending_restore markers) in a single SQLite transaction.
+func (s *Store) CommitSyncBatch(batch SyncBatch) error {
+	if batch.IsEmpty() {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowFloat()
+
+	if len(batch.Upserts) > 0 {
+		upsertStmt, err := tx.Prepare(`
+			INSERT INTO items (
+				rel_path, item_type, remote_id, remote_drivewsid, remote_etag,
+				remote_mtime, remote_size, local_mtime, local_size, local_sha256,
+				last_synced_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(rel_path) DO UPDATE SET
+				item_type=excluded.item_type,
+				remote_id=excluded.remote_id,
+				remote_drivewsid=excluded.remote_drivewsid,
+				remote_etag=excluded.remote_etag,
+				remote_mtime=excluded.remote_mtime,
+				remote_size=excluded.remote_size,
+				local_mtime=excluded.local_mtime,
+				local_size=excluded.local_size,
+				local_sha256=excluded.local_sha256,
+				last_synced_at=excluded.last_synced_at
+		`)
+		if err != nil {
+			return err
+		}
+		clearStmt, err := tx.Prepare("DELETE FROM pending_restore WHERE rel_path = ?")
+		if err != nil {
+			_ = upsertStmt.Close()
+			return err
+		}
+		for _, rec := range batch.Upserts {
+			ts := rec.LastSyncedAt
+			if ts == 0 {
+				ts = now
+			}
+			if _, err := upsertStmt.Exec(
+				rec.RelPath,
+				string(rec.ItemType),
+				ptrToNullStr(rec.RemoteID),
+				ptrToNullStr(rec.RemoteDrivewsID),
+				ptrToNullStr(rec.RemoteETag),
+				ptrToNullFloat(rec.RemoteMtime),
+				ptrToNullInt64(rec.RemoteSize),
+				ptrToNullFloat(rec.LocalMtime),
+				ptrToNullInt64(rec.LocalSize),
+				ptrToNullStr(rec.LocalSHA256),
+				ts,
+			); err != nil {
+				_ = clearStmt.Close()
+				_ = upsertStmt.Close()
+				return err
+			}
+			if _, err := clearStmt.Exec(rec.RelPath); err != nil {
+				_ = clearStmt.Close()
+				_ = upsertStmt.Close()
+				return err
+			}
+		}
+		if err := clearStmt.Close(); err != nil {
+			_ = upsertStmt.Close()
+			return err
+		}
+		if err := upsertStmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	if len(batch.DeletePaths) > 0 {
+		delStmt, err := tx.Prepare("DELETE FROM items WHERE rel_path = ?")
+		if err != nil {
+			return err
+		}
+		clearStmt, err := tx.Prepare("DELETE FROM pending_restore WHERE rel_path = ?")
+		if err != nil {
+			_ = delStmt.Close()
+			return err
+		}
+		for _, relPath := range batch.DeletePaths {
+			if _, err := delStmt.Exec(relPath); err != nil {
+				_ = clearStmt.Close()
+				_ = delStmt.Close()
+				return err
+			}
+			if _, err := clearStmt.Exec(relPath); err != nil {
+				_ = clearStmt.Close()
+				_ = delStmt.Close()
+				return err
+			}
+		}
+		if err := clearStmt.Close(); err != nil {
+			_ = delStmt.Close()
+			return err
+		}
+		if err := delStmt.Close(); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
 // CountItems returns (fileCount, folderCount) currently tracked.
 func (s *Store) CountItems() (int, int, error) {
 	var files, folders int
