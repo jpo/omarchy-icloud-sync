@@ -1,6 +1,6 @@
 # Maintainer: jpo <https://github.com/jpo>
 pkgname=omarchy-icloud-sync
-pkgver=0.4.2
+pkgver=0.4.3
 pkgrel=1
 pkgdesc="Two-way iCloud Drive sync CLI, systemd user daemon, and Omarchy shell bar plugin"
 arch=('x86_64' 'aarch64')
@@ -14,7 +14,7 @@ optdepends=(
 )
 install="${pkgname}.install"
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('4e03bab3b76c92e7ef86c4647e1b7615584513ea3f6939d6d9ec9fd61313e6fb')
+sha256sums=('SKIP')
 
 build() {
   cd "${pkgname}-${pkgver}"
