@@ -61,7 +61,7 @@ if [[ -n "${EXISTING_BIN}" ]] && (( UPGRADE_MODE == 0 )); then
   UPGRADE_MODE=1
 fi
 
-PINNED_VERSION="0.4.2"
+PINNED_VERSION="0.4.3"
 if [[ "${VERSION}" != "${PINNED_VERSION}" ]]; then
   echo "Refusing to install: manifest version v${VERSION} does not match pinned release checksums for v${PINNED_VERSION}." >&2
   exit 1
@@ -70,11 +70,11 @@ fi
 case "$(uname -m)" in
   x86_64|amd64)
     ARCH="amd64"
-    EXPECTED_SHA256="238724534e2ea86b6e45534e2d68efc36d3292f0e47d91a09e55f00084658ae9"
+    EXPECTED_SHA256="a5af81decbdc5ce9169da7a58f66bdd221a3e389e8688f1ccf3964ee8f8f2cd4"
     ;;
   aarch64|arm64)
     ARCH="arm64"
-    EXPECTED_SHA256="5526db3d5c17cf9ca714562bc83b0d5d39732ea9c8f79eab247bb6fb4f0d4bcf"
+    EXPECTED_SHA256="7583b8bd2316ef586c1ea67eebc80a5d1a6e8556e5943e972bb2d25d1788a0cd"
     ;;
   *)
     echo "Unsupported architecture: $(uname -m)" >&2
