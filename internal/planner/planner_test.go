@@ -369,3 +369,57 @@ func TestPreservedTimestampEditIsReconciled(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanSyncVerifyPathsDetectsPreservedTimestampEdit(t *testing.T) {
+	base := map[string]state.SyncRecord{
+		"docs/a.txt":  {ItemType: models.ItemTypeFile, LocalSize: i64Ptr(4), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("old-a"), RemoteETag: strPtr("e1"), RemoteSize: i64Ptr(4)},
+		"docs/b.txt":  {ItemType: models.ItemTypeFile, LocalSize: i64Ptr(4), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("old-b"), RemoteETag: strPtr("e2"), RemoteSize: i64Ptr(4)},
+		"other/c.txt": {ItemType: models.ItemTypeFile, LocalSize: i64Ptr(4), LocalMtime: f64Ptr(100), LocalSHA256: strPtr("old-c"), RemoteETag: strPtr("e3"), RemoteSize: i64Ptr(4)},
+	}
+	local := map[string]models.LocalItem{
+		"docs/a.txt":  {RelPath: "docs/a.txt", ItemType: models.ItemTypeFile, Size: 4, Mtime: 100},
+		"docs/b.txt":  {RelPath: "docs/b.txt", ItemType: models.ItemTypeFile, Size: 4, Mtime: 100},
+		"other/c.txt": {RelPath: "other/c.txt", ItemType: models.ItemTypeFile, Size: 4, Mtime: 100},
+	}
+	remote := map[string]models.RemoteItem{
+		"docs/a.txt":  {RelPath: "docs/a.txt", ItemType: models.ItemTypeFile, Size: 4, ETag: strPtr("e1")},
+		"docs/b.txt":  {RelPath: "docs/b.txt", ItemType: models.ItemTypeFile, Size: 4, ETag: strPtr("e2")},
+		"other/c.txt": {RelPath: "other/c.txt", ItemType: models.ItemTypeFile, Size: 4, ETag: strPtr("e3")},
+	}
+
+	var hashed []string
+	hashFn := func(it *models.LocalItem) (string, error) {
+		hashed = append(hashed, it.RelPath)
+		return "new-hash", nil
+	}
+
+	// Exact file match only hashes that file.
+	actions := planner.PlanSync(base, local, remote, planner.Options{
+		HashFn:      hashFn,
+		VerifyPaths: map[string]struct{}{"docs/a.txt": {}},
+	})
+	if len(actions) != 1 || actions[0].Kind != models.ActionUpload || actions[0].RelPath != "docs/a.txt" {
+		t.Fatalf("exact VerifyPaths actions = %+v, want upload docs/a.txt", actions)
+	}
+	if len(hashed) != 1 || hashed[0] != "docs/a.txt" {
+		t.Fatalf("exact VerifyPaths hashed = %v, want [docs/a.txt]", hashed)
+	}
+
+	// Directory prefix match hashes descendants under that directory without touching siblings.
+	hashed = nil
+	actions = planner.PlanSync(base, local, remote, planner.Options{
+		HashFn:      hashFn,
+		VerifyPaths: map[string]struct{}{"docs": {}},
+	})
+	if len(actions) != 2 {
+		t.Fatalf("dir VerifyPaths actions = %+v, want 2 uploads under docs/", actions)
+	}
+	for _, a := range actions {
+		if a.Kind != models.ActionUpload || (a.RelPath != "docs/a.txt" && a.RelPath != "docs/b.txt") {
+			t.Fatalf("unexpected action %+v", a)
+		}
+	}
+	if len(hashed) != 2 {
+		t.Fatalf("dir VerifyPaths hashed = %v, want 2 files under docs/", hashed)
+	}
+}

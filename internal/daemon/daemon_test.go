@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -889,5 +890,289 @@ func TestDaemonStartupWaitStopsImmediatelyOnRequestStop(t *testing.T) {
 	}
 	if syncCalls.Load() != 0 {
 		t.Fatalf("expected 0 sync calls when stopped during startup wait, got %d", syncCalls.Load())
+	}
+}
+
+type daemonInMemoryRemote struct {
+	mu      sync.Mutex
+	files   map[string][]byte
+	items   map[string]models.RemoteItem
+	failErr error
+	nextID  int
+}
+
+func newDaemonInMemoryRemote() *daemonInMemoryRemote {
+	return &daemonInMemoryRemote{
+		files: make(map[string][]byte),
+		items: make(map[string]models.RemoteItem),
+	}
+}
+
+func (r *daemonInMemoryRemote) setFail(err error) {
+	r.mu.Lock()
+	r.failErr = err
+	r.mu.Unlock()
+}
+
+func (r *daemonInMemoryRemote) fileContent(rel string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b, ok := r.files[rel]
+	return string(b), ok
+}
+
+func (r *daemonInMemoryRemote) ListTree(_ context.Context, _ *ignore.PathFilter, _ engine.ListTreeOptions) (map[string]models.RemoteItem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failErr != nil {
+		return nil, r.failErr
+	}
+	out := make(map[string]models.RemoteItem, len(r.items))
+	for k, v := range r.items {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (r *daemonInMemoryRemote) DownloadFile(_ context.Context, remote models.RemoteItem, destPath string) error {
+	r.mu.Lock()
+	if r.failErr != nil {
+		err := r.failErr
+		r.mu.Unlock()
+		return err
+	}
+	data := append([]byte(nil), r.files[remote.RelPath]...)
+	r.mu.Unlock()
+	return os.WriteFile(destPath, data, 0o644)
+}
+
+func (r *daemonInMemoryRemote) UploadFile(_ context.Context, relPath string, localPath string, existing *models.RemoteItem) (models.RemoteItem, error) {
+	data, err := os.ReadFile(localPath)
+	if err != nil {
+		return models.RemoteItem{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failErr != nil {
+		return models.RemoteItem{}, r.failErr
+	}
+	r.nextID++
+	id := fmt.Sprintf("doc-%d", r.nextID)
+	dwsID := fmt.Sprintf("FILE::%d", r.nextID)
+	if existing != nil && existing.RemoteID != "" {
+		id = existing.RemoteID
+		dwsID = existing.DrivewsID
+	}
+	etag := fmt.Sprintf("et-%d", r.nextID)
+	item := models.RemoteItem{
+		RelPath:   relPath,
+		ItemType:  models.ItemTypeFile,
+		RemoteID:  id,
+		DrivewsID: dwsID,
+		ETag:      &etag,
+		Size:      int64(len(data)),
+		Mtime:     float64(time.Now().Unix()),
+	}
+	r.files[relPath] = data
+	r.items[relPath] = item
+	return item, nil
+}
+
+func (r *daemonInMemoryRemote) Mkdir(_ context.Context, relPath string) (models.RemoteItem, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failErr != nil {
+		return models.RemoteItem{}, r.failErr
+	}
+	r.nextID++
+	etag := fmt.Sprintf("et-%d", r.nextID)
+	item := models.RemoteItem{
+		RelPath:   relPath,
+		ItemType:  models.ItemTypeFolder,
+		RemoteID:  fmt.Sprintf("dir-%d", r.nextID),
+		DrivewsID: fmt.Sprintf("FOLDER::%d", r.nextID),
+		ETag:      &etag,
+	}
+	r.items[relPath] = item
+	return item, nil
+}
+
+func (r *daemonInMemoryRemote) Delete(_ context.Context, remote models.RemoteItem, _ bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failErr != nil {
+		return r.failErr
+	}
+	delete(r.files, remote.RelPath)
+	delete(r.items, remote.RelPath)
+	return nil
+}
+
+func TestDaemonScheduledFullScanVerifiesPreservedMtimeEdit(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(localDir, "note.txt")
+	oldTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.WriteFile(notePath, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(notePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(tmp, "state.db")
+	rem := newDaemonInMemoryRemote()
+	now := time.Now()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.NotifyOnError = false
+
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: dbPath,
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", time.Hour),
+		Now:         func() time.Time { return now },
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			return rem, nil
+		},
+	})
+
+	if ok, _ := d.RunOnce(context.Background()); !ok {
+		t.Fatal("initial sync failed")
+	}
+	if got, _ := rem.fileContent("note.txt"); got != "aaaa" {
+		t.Fatalf("initial remote content = %q, want %q", got, "aaaa")
+	}
+
+	// Modify content while preserving size and mtime, without any fsnotify event.
+	if err := os.WriteFile(notePath, []byte("bbbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(notePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Incremental poll (< 24h) skips hashing untouched files.
+	now = now.Add(10 * time.Minute)
+	if ok, _ := d.RunOnce(context.Background()); !ok {
+		t.Fatal("incremental sync failed")
+	}
+	if got, _ := rem.fileContent("note.txt"); got != "aaaa" {
+		t.Fatalf("incremental sync unexpectedly uploaded %q", got)
+	}
+
+	// Scheduled 24h pass must verify file contents and upload the preserved-mtime edit.
+	now = now.Add(25 * time.Hour)
+	if ok, _ := d.RunOnce(context.Background()); !ok {
+		t.Fatal("scheduled full scan failed")
+	}
+	if got, _ := rem.fileContent("note.txt"); got != "bbbb" {
+		t.Fatalf("scheduled 24h pass missed preserved-mtime edit: remote has %q, want %q", got, "bbbb")
+	}
+}
+
+func TestDaemonFSNotifyPreservedMtimeEditUploadedImmediately(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(localDir, "note.txt")
+	oldTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.WriteFile(notePath, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(notePath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(tmp, "state.db")
+	rem := newDaemonInMemoryRemote()
+
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	cfg.DebounceSeconds = 1
+	cfg.PollIntervalSeconds = 300
+	cfg.NotifyOnError = false
+
+	var syncCalls atomic.Int32
+	d := daemon.New(cfg, daemon.Options{
+		StateDBPath: dbPath,
+		LockPath:    filepath.Join(tmp, "sync.lock"),
+		Notifier:    notify.New("icloud-sync", time.Hour),
+		RemoteFactory: func(context.Context, config.SyncConfig) (engine.RemoteDriveBackend, error) {
+			syncCalls.Add(1)
+			return rem, nil
+		},
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- d.RunForever(context.Background(), false) }()
+
+	// Wait for startup sync to finish (which sets last_full_scan_at so subsequent runs are incremental).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := rem.fileContent("note.txt"); ok && got == "aaaa" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, _ := rem.fileContent("note.txt"); got != "aaaa" {
+		d.RequestStop()
+		<-done
+		t.Fatalf("initial sync did not upload note.txt: got %q", got)
+	}
+
+	// Simulate a transient failure on the first post-edit sync, then recover, to verify
+	// dirty paths are preserved across failed cycles until verified cleanly.
+	rem.setFail(&url.Error{
+		Op:  "Post",
+		URL: "p102-drivews.icloud.com",
+		Err: errors.New("http2: timeout awaiting response headers"),
+	})
+
+	// Edit note.txt in place with identical size and restored mtime.
+	if err := os.WriteFile(notePath, []byte("zzzz"), 0o644); err != nil {
+		d.RequestStop()
+		<-done
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(notePath, oldTime, oldTime); err != nil {
+		d.RequestStop()
+		<-done
+		t.Fatal(err)
+	}
+
+	// Wait for the debounced sync attempt to hit the transient failure.
+	deadline = time.Now().Add(5 * time.Second)
+	for syncCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if syncCalls.Load() < 2 {
+		d.RequestStop()
+		<-done
+		t.Fatalf("expected debounced sync after preserved-mtime edit, got %d sync calls", syncCalls.Load())
+	}
+
+	// Clear the transient failure and trigger an immediate sync; preserved dirtyPath must still upload!
+	rem.setFail(nil)
+	d.RequestImmediateSync()
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, _ := rem.fileContent("note.txt"); got == "zzzz" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	d.RequestStop()
+	<-done
+
+	if got, _ := rem.fileContent("note.txt"); got != "zzzz" {
+		t.Fatalf("fsnotify dirty-path verification missed preserved-mtime edit after retry: remote has %q, want %q", got, "zzzz")
 	}
 }

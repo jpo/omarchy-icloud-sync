@@ -3749,3 +3749,98 @@ func TestPersistentRootIdentityUsesStableFSIDAndMigratesLegacyAnonDev(t *testing
 		}
 	}
 }
+
+func TestVerifyPathsAndFullScanTimestampBehavior(t *testing.T) {
+	tmp := t.TempDir()
+	localDir := filepath.Join(tmp, "iCloud")
+	dbPath := filepath.Join(tmp, "state.db")
+	if err := os.MkdirAll(filepath.Join(localDir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fileA := filepath.Join(localDir, "docs", "a.txt")
+	fileB := filepath.Join(localDir, "docs", "b.txt")
+	oldTime := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := os.WriteFile(fileA, []byte("aaaa"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("bbbb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(fileA, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(fileB, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := state.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	rem := newFakeRemote()
+	cfg := config.DefaultConfig()
+	cfg.LocalDir = localDir
+	eng := engine.New(cfg, st, rem)
+
+	// Initial sync uploads both files and records last_full_scan_at.
+	if res, err := eng.RunSync(context.Background(), engine.SyncOptions{}); err != nil || len(res.Errors) != 0 {
+		t.Fatalf("initial sync failed: res=%+v err=%v", res, err)
+	}
+
+	// Set last_full_scan_at back 25 hours so we can observe whether subsequent passes bump it.
+	oldFull := float64(time.Now().Add(-25 * time.Hour).Unix())
+	if _, err := st.RecordFullScanTime(oldFull); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edit both files preserving exact size and mtime (outside the 2s racy window).
+	if err := os.WriteFile(fileA, []byte("AAAA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(fileA, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("BBBB"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(fileB, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// RefreshFolderCache without FullScan/VerifyContent must NOT advance last_full_scan_at.
+	res, err := eng.RunSync(context.Background(), engine.SyncOptions{
+		RefreshFolderCache: true,
+		VerifyPaths:        map[string]struct{}{"docs/a.txt": {}},
+	})
+	if err != nil || len(res.Errors) != 0 {
+		t.Fatalf("verify-path sync failed: res=%+v err=%v", res, err)
+	}
+	if got := string(rem.files["docs/a.txt"]); got != "AAAA" {
+		t.Fatalf("VerifyPaths failed to upload docs/a.txt: remote has %q, want %q", got, "AAAA")
+	}
+	if got := string(rem.files["docs/b.txt"]); got != "bbbb" {
+		t.Fatalf("unexpected upload of unverified docs/b.txt: remote has %q", got)
+	}
+	gotFull, err := st.GetLastFullScanTime()
+	if err != nil || gotFull == nil {
+		t.Fatalf("GetLastFullScanTime failed: %v %v", gotFull, err)
+	}
+	if *gotFull != oldFull {
+		t.Fatalf("RefreshFolderCache without full content verification bumped last_full_scan_at: got %f, want %f", *gotFull, oldFull)
+	}
+
+	// FullScan verifies all remaining local files and advances last_full_scan_at.
+	res, err = eng.RunSync(context.Background(), engine.SyncOptions{FullScan: true})
+	if err != nil || len(res.Errors) != 0 {
+		t.Fatalf("full scan failed: res=%+v err=%v", res, err)
+	}
+	if got := string(rem.files["docs/b.txt"]); got != "BBBB" {
+		t.Fatalf("FullScan failed to upload docs/b.txt: remote has %q, want %q", got, "BBBB")
+	}
+	gotFull, err = st.GetLastFullScanTime()
+	if err != nil || gotFull == nil || *gotFull <= oldFull {
+		t.Fatalf("FullScan did not advance last_full_scan_at: got %v (old %f), err=%v", gotFull, oldFull, err)
+	}
+}

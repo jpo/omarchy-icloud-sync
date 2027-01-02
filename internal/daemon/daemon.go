@@ -52,6 +52,7 @@ const (
 	networkReadyWaitTimeout         = 30 * time.Second
 	networkReadyPollInterval        = 2 * time.Second
 	wakeSuspendThreshold            = 30 * time.Second
+	maxDirtyVerifyPaths             = 4096
 )
 
 // SyncDaemon combines recursive inotify watching with periodic remote polling.
@@ -70,6 +71,8 @@ type SyncDaemon struct {
 
 	mu                       sync.Mutex
 	dirty                    bool
+	dirtyPaths               map[string]struct{}
+	verifyAllLocal           bool
 	lastFSEvent              time.Time
 	forceSync                bool
 	cancelActive             context.CancelFunc
@@ -204,6 +207,73 @@ func (d *SyncDaemon) markDirty() {
 	d.lastFSEvent = d.now()
 	d.mu.Unlock()
 	d.wake()
+}
+
+func (d *SyncDaemon) markDirtyPath(relPath string) {
+	d.mu.Lock()
+	d.dirty = true
+	d.lastFSEvent = d.now()
+	if relPath != "" && !d.verifyAllLocal {
+		if d.dirtyPaths == nil {
+			d.dirtyPaths = make(map[string]struct{})
+		}
+		if len(d.dirtyPaths) >= maxDirtyVerifyPaths {
+			d.verifyAllLocal = true
+			d.dirtyPaths = nil
+		} else {
+			d.dirtyPaths[relPath] = struct{}{}
+		}
+	}
+	d.mu.Unlock()
+	d.wake()
+}
+
+func (d *SyncDaemon) markDirtyVerifyAll() {
+	d.mu.Lock()
+	d.dirty = true
+	d.verifyAllLocal = true
+	d.dirtyPaths = nil
+	d.lastFSEvent = d.now()
+	d.mu.Unlock()
+	d.wake()
+}
+
+func (d *SyncDaemon) takePendingVerify() (map[string]struct{}, bool) {
+	d.mu.Lock()
+	paths := d.dirtyPaths
+	verifyAll := d.verifyAllLocal
+	d.dirtyPaths = nil
+	d.verifyAllLocal = false
+	d.mu.Unlock()
+	return paths, verifyAll
+}
+
+func (d *SyncDaemon) restorePendingVerify(paths map[string]struct{}, verifyAll bool, markDirty bool) {
+	if !verifyAll && len(paths) == 0 {
+		return
+	}
+	d.mu.Lock()
+	if markDirty {
+		d.dirty = true
+		d.lastFSEvent = d.now()
+	}
+	if verifyAll || d.verifyAllLocal {
+		d.verifyAllLocal = true
+		d.dirtyPaths = nil
+	} else {
+		if d.dirtyPaths == nil {
+			d.dirtyPaths = make(map[string]struct{}, len(paths))
+		}
+		for p := range paths {
+			if len(d.dirtyPaths) >= maxDirtyVerifyPaths {
+				d.verifyAllLocal = true
+				d.dirtyPaths = nil
+				break
+			}
+			d.dirtyPaths[p] = struct{}{}
+		}
+	}
+	d.mu.Unlock()
 }
 
 func (d *SyncDaemon) nowFloat() float64 {
@@ -407,10 +477,19 @@ func (d *SyncDaemon) writeStoppedStatus() {
 func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 	startedAt := d.nowFloat()
 	pollInterval := time.Duration(d.Config.PollIntervalSeconds) * time.Second
+	pendingVerifyPaths, pendingVerifyAll := d.takePendingVerify()
+	verifyCompleted := false
+	requeueDirtyOnAbort := false
+	defer func() {
+		if !verifyCompleted {
+			d.restorePendingVerify(pendingVerifyPaths, pendingVerifyAll, requeueDirtyOnAbort)
+		}
+	}()
 
 	lock, err := engine.AcquireSyncLock(d.LockPath, false)
 	if err != nil {
 		if errors.Is(err, models.ErrSyncLocked) {
+			requeueDirtyOnAbort = true
 			slog.Info("another sync is already in progress; skipping cycle")
 			return true, pollInterval
 		}
@@ -489,10 +568,11 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 		engineRan = true
 		var result *models.SyncResult
 		result, err = eng.RunSync(ctx, engine.SyncOptions{
-			DryRun:             false,
-			FullScan:           false,
-			RefreshFolderCache: needFull,
-			Progress:           prog,
+			DryRun:        false,
+			FullScan:      needFull,
+			VerifyContent: needFull || pendingVerifyAll,
+			VerifyPaths:   pendingVerifyPaths,
+			Progress:      prog,
 			SkipRunRecordOnErr: func(runErr error) bool {
 				if !isTransientNetworkError(runErr) {
 					return false
@@ -547,6 +627,7 @@ func (d *SyncDaemon) RunOnce(ctx context.Context) (bool, time.Duration) {
 					"partial_error",
 				)
 			}
+			verifyCompleted = len(result.Errors) == 0
 			return len(result.Errors) == 0, pollInterval
 		}
 	}
@@ -801,13 +882,16 @@ func (d *SyncDaemon) RunForever(ctx context.Context, installSignals bool) error 
 				}
 				if pathFilter.ShouldSync(rel, isDir) || (statErr != nil && pathFilter.ShouldSync(rel, true)) {
 					slog.Debug("local fs event", "op", ev.Op.String(), "path", rel)
-					d.markDirty()
+					d.markDirtyPath(rel)
 				}
 			case err, ok := <-watcher.Errors:
 				if !ok {
 					return
 				}
 				slog.Warn("fsnotify watcher error", "err", err)
+				if errors.Is(err, fsnotify.ErrEventOverflow) {
+					d.markDirtyVerifyAll()
+				}
 			}
 		}
 	}()

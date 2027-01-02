@@ -24,6 +24,7 @@ type Options struct {
 	DeletePolicy    config.DeletePolicy
 	HashFn          HashFunc
 	VerifyContent   bool
+	VerifyPaths     map[string]struct{}
 	SkippedSymlinks map[string]struct{}
 	PendingRestores map[string]struct{}
 }
@@ -367,7 +368,8 @@ func PlanSync(
 
 		// Case 5: Present on both sides AND in baseline
 		rChanged := remoteChanged(remote, base)
-		lChanged := localChanged(local, base, opts.HashFn, rChanged || opts.VerifyContent)
+		verifyPath := isUnderAnyPath(relPath, opts.VerifyPaths)
+		lChanged := localChanged(local, base, opts.HashFn, rChanged || opts.VerifyContent || verifyPath)
 
 		if _, pendingRestore := opts.PendingRestores[relPath]; pendingRestore {
 			if local.ItemType == models.ItemTypeFile && remote.ItemType == models.ItemTypeFile {

@@ -647,6 +647,8 @@ type SyncOptions struct {
 	DryRun             bool
 	FullScan           bool
 	RefreshFolderCache bool
+	VerifyContent      bool
+	VerifyPaths        map[string]struct{}
 	RebindRoot         bool
 	Progress           *SyncProgress
 	SkipRunRecordOnErr func(error) bool
@@ -1175,8 +1177,10 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 	if opts.Progress != nil && opts.Progress.OnPhase != nil {
 		opts.Progress.OnPhase("plan")
 	}
+	verifyContent := opts.FullScan || opts.VerifyContent
 	actions := planner.PlanSync(baseline, localItems, remoteItems, planner.Options{
-		VerifyContent:   opts.FullScan,
+		VerifyContent:   verifyContent,
+		VerifyPaths:     opts.VerifyPaths,
 		ConflictPolicy:  e.Config.ConflictPolicy,
 		DeletePolicy:    e.Config.DeletePolicy,
 		HashFn:          func(it *models.LocalItem) (string, error) { return ComputeSHA256(it.AbsPath) },
@@ -1212,7 +1216,8 @@ func (e *Engine) RunSync(ctx context.Context, opts SyncOptions) (res *models.Syn
 		if len(result.Errors) == 0 {
 			sigToCommit = filterSig
 		}
-		recFull := (effectiveFullScan || len(folderCache) == 0) && len(result.Errors) == 0
+		fullContentVerified := verifyContent || len(baseline) == 0
+		recFull := (effectiveFullScan || len(folderCache) == 0) && fullContentVerified && len(result.Errors) == 0
 		if err := e.State.CommitFolderCacheState(fps, dirty, validFolders, sigToCommit, recFull); err != nil {
 			return result, err
 		}
@@ -1327,7 +1332,8 @@ func (e *Engine) runStreamingSync(
 	}
 	if len(rootFilesBase) > 0 || len(rootFilesLocal) > 0 || len(rootFilesRemote) > 0 {
 		rootActions := planner.PlanSync(rootFilesBase, rootFilesLocal, rootFilesRemote, planner.Options{
-			VerifyContent:   opts.FullScan,
+			VerifyContent:   opts.FullScan || opts.VerifyContent,
+			VerifyPaths:     opts.VerifyPaths,
 			ConflictPolicy:  e.Config.ConflictPolicy,
 			DeletePolicy:    e.Config.DeletePolicy,
 			HashFn:          hashFn,
@@ -1446,7 +1452,8 @@ func (e *Engine) runStreamingSync(
 			}
 			if len(dirFilesBase) > 0 || len(dirFilesLocal) > 0 || len(dirFilesRemote) > 0 {
 				dfActions := planner.PlanSync(dirFilesBase, dirFilesLocal, dirFilesRemote, planner.Options{
-					VerifyContent:   opts.FullScan,
+					VerifyContent:   opts.FullScan || opts.VerifyContent,
+					VerifyPaths:     opts.VerifyPaths,
 					ConflictPolicy:  e.Config.ConflictPolicy,
 					DeletePolicy:    e.Config.DeletePolicy,
 					HashFn:          hashFn,
@@ -1613,7 +1620,8 @@ func (e *Engine) runStreamingSync(
 		recordShadowed(subRemote)
 
 		subActions := planner.PlanSync(subBase, subLocal, subRemote, planner.Options{
-			VerifyContent:   opts.FullScan,
+			VerifyContent:   opts.FullScan || opts.VerifyContent,
+			VerifyPaths:     opts.VerifyPaths,
 			ConflictPolicy:  e.Config.ConflictPolicy,
 			DeletePolicy:    e.Config.DeletePolicy,
 			HashFn:          hashFn,
@@ -1683,7 +1691,8 @@ func (e *Engine) runStreamingSync(
 		if len(result.Errors) == 0 {
 			sigToCommit = filterSig
 		}
-		recFull := (effectiveFullScan || len(folderCache) == 0) && len(result.Errors) == 0
+		fullContentVerified := opts.FullScan || opts.VerifyContent || len(baseline) == 0
+		recFull := (effectiveFullScan || len(folderCache) == 0) && fullContentVerified && len(result.Errors) == 0
 		if err := e.State.CommitFolderCacheState(allFPs, allDirty, allRemoteFolders, sigToCommit, recFull); err != nil {
 			return result, err
 		}
